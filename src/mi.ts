@@ -36,7 +36,6 @@ export function parseCString(s: string, i: number): [string, number] {
       i += 2;
       continue;
     }
-    // 普通字符（可能是代理对）
     const cp = s.codePointAt(i)!;
     const ch = String.fromCodePoint(cp);
     pushStr(ch);
@@ -86,7 +85,6 @@ function parseValue(s: string, i: number): [MIValue, number] {
 }
 
 function addField(obj: MITuple, k: string, v: MIValue) {
-  // 同名字段（如 frame 列表里的 bkpt 多次出现）合并成数组
   if (k in obj) {
     const prev = obj[k];
     if (Array.isArray(prev) && (prev as any).__multi) prev.push(v);
@@ -152,48 +150,75 @@ export class MIError extends Error {
 
 export interface MIResult { cls: string; data: MITuple; console: string; }
 
-interface Pending { token: number; cmd: string; resolve: (r: MIResult) => void; reject: (e: Error) => void; console: string[]; }
+interface QueuedCmd { cmd: string; timeoutMs: number; resolve: (r: MIResult) => void; reject: (e: Error) => void; }
+interface Pending extends QueuedCmd { token: number; console: string[]; timer?: NodeJS.Timeout; }
 
 export const CPVIZ_BEGIN = '@@CPVIZ@@';
 export const CPVIZ_END = '@@END@@';
+export const DEFAULT_MI_TIMEOUT_MS = 15000;
 
 export class Gdb extends EventEmitter {
   private proc?: ChildProcessWithoutNullStreams;
   private nextToken = 1;
   private current?: Pending;
-  private queue: { cmd: string; resolve: (r: MIResult) => void; reject: (e: Error) => void }[] = [];
+  private queue: QueuedCmd[] = [];
   private buf = '';
+  private killTimer?: NodeJS.Timeout;
   public exited = false;
   public log: (line: string) => void = () => { /* 默认不记录 */ };
 
   start(gdbPath: string, args: string[], cwd: string, env?: NodeJS.ProcessEnv): void {
+    this.exited = false;
     this.proc = spawn(gdbPath, args, { cwd, env: env ?? process.env, windowsHide: true });
     this.proc.stdout.setEncoding('utf8');
     this.proc.stderr.setEncoding('utf8');
+    // 防止 GDB 崩溃退出时 stdin 写入触发未捕获 EPIPE 异常
+    this.proc.stdin.on('error', e => { this.log('stdin error: ' + e.message); });
     this.proc.stdout.on('data', (d: string) => this.onData(d));
     this.proc.stderr.on('data', (d: string) => this.emit('stderr', d));
-    this.proc.on('error', e => { this.exited = true; this.failAll(e); this.emit('error', e); });
-    this.proc.on('exit', code => { this.exited = true; this.failAll(new Error('GDB 已退出')); this.emit('exit', code); });
+    this.proc.on('error', e => {
+      this.exited = true;
+      if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = undefined; }
+      this.failAll(e);
+      this.emit('error', e);
+    });
+    this.proc.on('exit', code => {
+      this.exited = true;
+      if (this.killTimer) { clearTimeout(this.killTimer); this.killTimer = undefined; }
+      this.failAll(new Error('GDB 已退出'));
+      this.emit('exit', code);
+    });
   }
 
   get pid(): number | undefined { return this.proc?.pid; }
 
+  private clearCurrentTimer(p?: Pending) {
+    if (p?.timer) { clearTimeout(p.timer); p.timer = undefined; }
+  }
+
   private failAll(e: Error) {
-    if (this.current) { this.current.reject(e); this.current = undefined; }
+    if (this.current) {
+      const p = this.current;
+      this.current = undefined;
+      this.clearCurrentTimer(p);
+      p.reject(e);
+    }
     for (const q of this.queue.splice(0)) q.reject(e);
   }
 
   private onData(d: string) {
     this.buf += d;
+    let start = 0;
     let nl: number;
-    while ((nl = this.buf.indexOf('\n')) >= 0) {
-      let line = this.buf.slice(0, nl);
-      this.buf = this.buf.slice(nl + 1);
+    while ((nl = this.buf.indexOf('\n', start)) >= 0) {
+      let line = this.buf.slice(start, nl);
+      start = nl + 1;
       if (line.endsWith('\r')) line = line.slice(0, -1);
       if (!line) continue;
       this.log('<- ' + (line.length > 400 ? line.slice(0, 400) + '…' : line));
       this.onLine(line);
     }
+    if (start > 0) this.buf = this.buf.slice(start);
   }
 
   private onLine(line: string) {
@@ -201,14 +226,18 @@ export class Gdb extends EventEmitter {
     switch (rec.kind) {
       case 'result': {
         const p = this.current;
-        if (p && (rec.token === undefined || rec.token === p.token)) {
+        // 对已发送 token 的请求要求精确匹配 token，防止无 token 的异步 ^error 误完成排队命令
+        if (p && rec.token === p.token) {
           this.current = undefined;
+          this.clearCurrentTimer(p);
           const consoleText = p.console.join('');
           if (rec.cls === 'error') {
             const msg = (rec.data?.msg as string) ?? 'GDB 错误';
             p.reject(new MIError(msg, p.cmd));
           } else p.resolve({ cls: rec.cls!, data: rec.data ?? {}, console: consoleText });
           this.pump();
+        } else if (rec.token === undefined && rec.cls === 'error') {
+          this.log('<- (unmatched error) ' + String(rec.data?.msg ?? ''));
         }
         break;
       }
@@ -228,39 +257,61 @@ export class Gdb extends EventEmitter {
 
   private pump() {
     if (this.current || !this.queue.length || !this.proc) return;
+    if (this.exited || !this.proc.stdin.writable) {
+      this.failAll(new Error('GDB 输入通道已关闭'));
+      return;
+    }
     const q = this.queue.shift()!;
     const token = this.nextToken++;
-    this.current = { token, cmd: q.cmd, resolve: q.resolve, reject: q.reject, console: [] };
+    const pending: Pending = { token, cmd: q.cmd, timeoutMs: q.timeoutMs, resolve: q.resolve, reject: q.reject, console: [] };
+    if (q.timeoutMs > 0) {
+      pending.timer = setTimeout(() => {
+        if (this.current !== pending) return;
+        this.current = undefined;
+        this.clearCurrentTimer(pending);
+        pending.reject(new MIError(`GDB 命令超时（${Math.round(q.timeoutMs / 1000)}s）：${q.cmd}`, q.cmd));
+        this.pump();
+      }, q.timeoutMs);
+    }
+    this.current = pending;
     const line = token + q.cmd;
     this.log('-> ' + line);
-    this.proc.stdin.write(line + '\n');
+    try {
+      this.proc.stdin.write(line + '\n');
+    } catch (e: any) {
+      if (this.current === pending) {
+        this.current = undefined;
+        this.clearCurrentTimer(pending);
+        pending.reject(new Error('写入 GDB 失败：' + (e?.message ?? String(e))));
+        this.pump();
+      }
+    }
   }
 
-  /** 发送一条 MI 命令；命令按顺序串行执行，便于把控制台输出归到对应命令。 */
-  send(cmd: string): Promise<MIResult> {
+  /** 发送一条 MI 命令；命令按顺序串行执行，带超时保护避免队列永久卡死。 */
+  send(cmd: string, timeoutMs = DEFAULT_MI_TIMEOUT_MS): Promise<MIResult> {
     if (this.exited) return Promise.reject(new Error('GDB 已退出'));
     return new Promise((resolve, reject) => {
-      this.queue.push({ cmd, resolve, reject });
+      this.queue.push({ cmd, timeoutMs, resolve, reject });
       this.pump();
     });
   }
 
   /** 绕开队列直接写一行（用于 -exec-interrupt：程序运行时队列可能被同步模式阻塞） */
   sendNow(cmd: string): void {
-    if (!this.proc || this.exited) return;
-    // 即时命令也带独立 token，防止其结果抢先完成队列中的另一条命令。
+    if (!this.proc || this.exited || !this.proc.stdin.writable) return;
     const line = this.nextToken++ + cmd;
     this.log('-> (now) ' + line);
-    this.proc.stdin.write(line + '\n');
+    try { this.proc.stdin.write(line + '\n'); } catch { /* ignore */ }
   }
 
-  console(command: string): Promise<MIResult> {
-    return this.send('-interpreter-exec console ' + miQuote(command));
+  console(command: string, timeoutMs = DEFAULT_MI_TIMEOUT_MS): Promise<MIResult> {
+    return this.send('-interpreter-exec console ' + miQuote(command), timeoutMs);
   }
 
   /** 调用 cpviz Python 命令，返回 result 字段 */
-  async py<T = any>(name: string, args: unknown = {}): Promise<T> {
-    const r = await this.console(name + ' ' + asciiJson(args));
+  async py<T = any>(name: string, args: unknown = {}, timeoutMs = DEFAULT_MI_TIMEOUT_MS): Promise<T> {
+    const r = await this.console(name + ' ' + asciiJson(args), timeoutMs);
     const text = r.console;
     const a = text.lastIndexOf(CPVIZ_BEGIN);
     const b = text.lastIndexOf(CPVIZ_END);
@@ -270,9 +321,24 @@ export class Gdb extends EventEmitter {
     return obj.result as T;
   }
 
-  kill(): void {
-    try { this.proc?.stdin.end(); } catch { /* ignore */ }
+  kill(graceMs = 300): void {
+    this.clearCurrentTimer(this.current);
+    try { if (this.proc?.stdin.writable) this.proc.stdin.end(); } catch { /* ignore */ }
     const p = this.proc;
-    setTimeout(() => { try { if (p && !this.exited) p.kill(); } catch { /* ignore */ } }, 800);
+    if (!p || this.exited) return;
+    if (this.killTimer) clearTimeout(this.killTimer);
+    const forceTerminate = () => {
+      try {
+        if (this.exited) return;
+        if (process.platform === 'win32' && p.pid) {
+          const tk = spawn('taskkill', ['/F', '/T', '/PID', String(p.pid)], { windowsHide: true, stdio: 'ignore' });
+          tk.on('error', () => { try { p.kill(); } catch { /* ignore */ } });
+        } else {
+          p.kill('SIGKILL');
+        }
+      } catch { /* ignore */ }
+    };
+    if (graceMs <= 0) forceTerminate();
+    else this.killTimer = setTimeout(forceTerminate, graceMs);
   }
 }

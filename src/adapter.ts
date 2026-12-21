@@ -1,4 +1,5 @@
 // 自研调试适配器：DAP 请求 ↔ GDB/MI 命令 + cpviz Python 扩展。不依赖 vscode，可独立运行测试。
+import { spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { StringDecoder } from 'string_decoder';
@@ -7,9 +8,10 @@ import {
   OutputEvent, Scope, Source, StackFrame, StoppedEvent, TerminatedEvent, Thread,
 } from '@vscode/debugadapter';
 import { DebugProtocol } from '@vscode/debugprotocol';
-import { compile, buildDirFor, defaultBuildRoot, BuildResult } from './build';
-import { Gdb, MIError, MIRecord, MITuple, miQuote } from './mi';
+import { compile, buildDirFor, defaultBuildRoot, ensureBreakHelper, BuildResult } from './build';
+import { Gdb, MIRecord, MITuple, miQuote } from './mi';
 import { SubTable } from './subscripts';
+import { normalizePathKey } from './toolchain';
 
 export interface CpvizLaunchArgs extends DebugProtocol.LaunchRequestArguments {
   sourceFile: string;
@@ -17,6 +19,7 @@ export interface CpvizLaunchArgs extends DebugProtocol.LaunchRequestArguments {
   compilerFlags: string[];
   boundsCheck?: boolean;
   buildRoot?: string;
+  usePch?: boolean;
   gdbPath: string;
   pythonScript: string;
   printerDirs?: string[];
@@ -39,6 +42,16 @@ export interface CpvizLaunchArgs extends DebugProtocol.LaunchRequestArguments {
 
 type Phase = 'init' | 'running' | 'stopped' | 'exited' | 'startMain' | 'recording' | 'replaying';
 
+interface ReplayAction {
+  kind: 'replay';
+  target: number;
+  targetLine?: number;
+  targetHitCount?: number;
+  expectLine?: number;
+  expectFunc?: string;
+  expectDepth?: number;
+}
+
 interface FrameRef { thread: number; level: number; }
 interface VarRef {
   thread: number; level: number;
@@ -50,6 +63,8 @@ interface VarRef {
 }
 
 const SEQ_KINDS = new Set(['array', 'vector', 'stdarray', 'seq', 'set', 'map', 'heap', 'stack', 'queue', 'bitset']);
+const MAX_STDOUT_EMIT_BYTES = 16 * 1024 * 1024; // 单次执行最多推送 16 MiB 到面板与调试控制台，防止死循环刷屏 OOM
+const isAscii = (s: string) => /^[\x20-\x7e]*$/.test(s);
 
 export function translateError(msg: string): string {
   let m: RegExpMatchArray | null;
@@ -69,28 +84,50 @@ const SIGNALS: Record<string, string> = {
   SIGBUS: '总线错误（SIGBUS）：内存访问未对齐或越界',
 };
 
+function syncSharedScript(src: string, buildRoot: string): string {
+  const dst = path.join(buildRoot, 'cpviz.py');
+  try {
+    fs.mkdirSync(buildRoot, { recursive: true });
+    const srcStat = fs.statSync(src);
+    let needCopy = true;
+    try {
+      const dstStat = fs.statSync(dst);
+      if (dstStat.size === srcStat.size && dstStat.mtimeMs >= srcStat.mtimeMs) needCopy = false;
+    } catch { /* need copy */ }
+    if (needCopy) {
+      fs.copyFileSync(src, dst);
+      try { fs.utimesSync(dst, srcStat.atime, srcStat.mtime); } catch { /* ignore */ }
+    }
+    return dst;
+  } catch {
+    return src;
+  }
+}
+
 export class CpvizDebugSession extends LoggingDebugSession {
   private gdb = new Gdb();
   private args!: CpvizLaunchArgs;
   private phase: Phase = 'init';
   private build?: BuildResult;
+  private buildRoot = '';
   private buildDir = '';
   private inFile = '';
   private outFile = '';
   private traceFile = '';
   private outOffset = 0;
+  private outTruncated = false;
   private outDecoder = new StringDecoder('utf8');
   private inferiorAlive = false;
   private inferiorPid?: number;
   private asyncMode = false;
   private replayTarget = -1;
-  private startAction: { kind: 'record' } | { kind: 'replay'; target: number } | null = null;
+  private startAction: { kind: 'record' } | ReplayAction | null = null;
   private traceLoaded = false;
   private stopThread = 1;
   private frames = new Map<number, FrameRef>();
   private nextFrameId = 1;
   private vars = new Handles<VarRef>();
-  private bps = new Map<string, string[]>();     // 文件名 -> GDB 断点号
+  private bps = new Map<string, string[]>();     // 规范化路径键 -> GDB 断点号
   private bpStates = new Map<string, DebugProtocol.Breakpoint>();
   private userBpCount = 0;
   private configured = false;
@@ -99,6 +136,9 @@ export class CpvizDebugSession extends LoggingDebugSession {
   private terminating = false;
   private execChain: Promise<void> = Promise.resolve();
   private pauseRequested = false;
+  private pauseTimer?: NodeJS.Timeout;
+  private breakHelperPromise?: Promise<string | null>;
+  private stopSnapCache = new Map<string, any>();
 
   constructor() {
     super();
@@ -128,26 +168,37 @@ export class CpvizDebugSession extends LoggingDebugSession {
 
   private custom(name: string, body: unknown) { this.sendEvent(new Event(name, body)); }
 
+  private clearPauseTimer() {
+    if (this.pauseTimer) { clearTimeout(this.pauseTimer); this.pauseTimer = undefined; }
+  }
+
   // ------------------------------------------------------------ 启动
   protected async launchRequest(response: DebugProtocol.LaunchResponse, args: CpvizLaunchArgs): Promise<void> {
     this.args = args;
     this.sourceBase = path.basename(args.sourceFile);
     try {
       if (!args.sourceFile || !fs.existsSync(args.sourceFile)) throw new Error('找不到要调试的源文件：' + args.sourceFile);
+      this.buildRoot = defaultBuildRoot(args.buildRoot);
+      this.buildDir = buildDirFor(this.buildRoot, args.sourceFile);
+      if (process.platform === 'win32') {
+        // 异步预热极速中断辅助程序，不阻塞首次启动
+        this.breakHelperPromise = ensureBreakHelper(this.buildRoot, args.compilerPath);
+      }
+
       // 1. 编译
-      this.buildDir = buildDirFor(defaultBuildRoot(args.buildRoot), args.sourceFile);
       this.out(`编译 ${this.sourceBase} …`);
       const b = await compile({
         sourceFile: args.sourceFile, compiler: args.compilerPath, flags: args.compilerFlags,
-        buildDir: this.buildDir, boundsCheck: args.boundsCheck, ioHeader: true,
+        buildDir: this.buildDir, buildRoot: this.buildRoot, boundsCheck: args.boundsCheck,
+        ioHeader: true, usePch: args.usePch,
       });
       this.build = b;
-      this.custom('cpviz/build', { ok: b.ok, diagnostics: b.diagnostics, output: b.output, command: b.command, skipped: b.skipped, ms: b.ms });
+      this.custom('cpviz/build', { ok: b.ok, diagnostics: b.diagnostics, output: b.output, command: b.command, skipped: b.skipped, usedPch: b.usedPch, ms: b.ms });
       if (!b.ok) {
         this.out(b.output || '编译失败', 'stderr');
         throw new Error('编译失败，错误已列在“问题”面板中');
       }
-      this.out(b.skipped ? '源文件没有变化，跳过编译' : `编译完成，用时 ${(b.ms / 1000).toFixed(1)} 秒`);
+      this.out(b.skipped ? '源文件与头文件没有变化，跳过编译' : `编译完成，用时 ${(b.ms / 1000).toFixed(1)} 秒${b.usedPch ? '（PCH 加速）' : ''}`);
       if (b.output.trim()) this.out(b.output, 'stderr');
 
       // 2. 输入输出文件
@@ -165,9 +216,15 @@ export class CpvizDebugSession extends LoggingDebugSession {
       this.gdb.on('stderr', (t: string) => this.out(t, 'stderr'));
       this.gdb.on('target', (t: string) => this.out(t, 'stdout'));
       this.gdb.on('raw', (t: string) => this.out(t, 'stdout'));
-      this.gdb.on('exit', () => { if (!this.terminating) { this.out('GDB 已退出', 'stderr'); this.sendEvent(new TerminatedEvent()); } });
+      this.gdb.on('exit', () => {
+        this.clearPauseTimer();
+        this.inferiorAlive = false;
+        this.inferiorPid = undefined;
+        if (!this.terminating) { this.out('GDB 已退出', 'stderr'); this.sendEvent(new TerminatedEvent()); }
+      });
       this.gdb.on('error', (e: Error) => this.out(`无法启动 GDB（${args.gdbPath}）：${e.message}`, 'stderr'));
-      this.gdb.start(args.gdbPath, ['--interpreter=mi2', '-q', '-nx'], this.buildDir);
+      const runCwd = args.cwd && isAscii(args.cwd) && fs.existsSync(args.cwd) ? args.cwd : this.buildDir;
+      this.gdb.start(args.gdbPath, ['--interpreter=mi2', '-q', '-nx'], runCwd);
 
       const g = this.gdb;
       await g.send('-gdb-set pagination off');
@@ -178,17 +235,17 @@ export class CpvizDebugSession extends LoggingDebugSession {
         try { await g.send('-gdb-set target-async on'); this.asyncMode = true; } catch { this.asyncMode = false; }
       }
       try { await g.send('-enable-pretty-printing'); } catch { /* 老版本 */ }
-      // 把 Python 扩展复制到只含 ASCII 的构建目录再加载（扩展安装路径可能含中文用户名）
-      const py = path.join(this.buildDir, 'cpviz.py');
-      try { fs.copyFileSync(args.pythonScript, py); } catch { /* 用原路径 */ }
-      await g.console('source ' + (fs.existsSync(py) ? py : args.pythonScript).replace(/\\/g, '/'));
+      // 共享一份 <buildRoot>/cpviz.py，仅当缺失或变更时复制，避免每题重复拷贝
+      const py = syncSharedScript(args.pythonScript, this.buildRoot);
+      await g.console('source ' + py.replace(/\\/g, '/'));
       const cfg = await g.py('cpviz-config', {
         printerDirs: (args.printerDirs ?? []).map(p => p.replace(/\\/g, '/')),
         sentinels: args.sentinels ?? ['LLONG_MAX', 'INT_MAX', '0x3f3f3f3f', '0x3f3f3f3f3f3f3f3f'],
         count: args.defaultCount ?? 10, preview: args.defaultCount ?? 10,
+        skipStd: args.skipStd !== false,
       });
-      if (cfg.loaded.some((s: string) => s.includes('失败'))) this.out('提示：' + cfg.loaded.join('；'));
-      if (args.skipStd !== false) {
+      if (cfg.loaded?.some((s: string) => s.includes('失败'))) this.out('提示：' + cfg.loaded.join('；'));
+      if (args.skipStd !== false && !cfg.skippedStd) {
         for (const c of ['skip -rfunction ^std::', 'skip -rfunction ^__gnu_cxx::', 'skip -gfile */include/c++/*', 'skip -gfile */bits/*']) {
           try { await g.console(c); } catch { /* 老版本 GDB 不支持 -gfile */ }
         }
@@ -205,6 +262,7 @@ export class CpvizDebugSession extends LoggingDebugSession {
     } catch (e: any) {
       this.sendErrorResponse(response, { id: 1001, format: translateError(e?.message ?? String(e)), showUser: true });
       this.terminating = true;
+      this.clearPauseTimer();
       this.gdb.kill();
       this.sendEvent(new TerminatedEvent());
     }
@@ -226,8 +284,10 @@ export class CpvizDebugSession extends LoggingDebugSession {
   }
 
   private async runInferior() {
-    if (this.inferiorAlive) { try { await this.gdb.console('kill'); } catch { /* ignore */ } this.inferiorAlive = false; }
+    if (this.inferiorAlive) { try { await this.gdb.console('kill'); } catch { /* ignore */ } this.inferiorAlive = false; this.inferiorPid = undefined; }
+    this.stopSnapCache.clear();
     this.outOffset = 0;
+    this.outTruncated = false;
     this.outDecoder = new StringDecoder('utf8');
     try { fs.writeFileSync(this.outFile, ''); } catch { /* ignore */ }
     this.custom('cpviz/stdout', { text: '', append: false });
@@ -247,14 +307,30 @@ export class CpvizDebugSession extends LoggingDebugSession {
     try {
       const st = fs.statSync(this.outFile);
       if (st.size > this.outOffset) {
-        fd = fs.openSync(this.outFile, 'r');
-        while (this.outOffset < st.size) {
-          const len = Math.min(st.size - this.outOffset, 4 * 1024 * 1024);
-          const buf = Buffer.alloc(len);
-          const read = fs.readSync(fd, buf, 0, len, this.outOffset);
-          if (!read) break;
-          this.outOffset += read;
-          emit(this.outDecoder.write(buf.subarray(0, read)));
+        if (this.outOffset >= MAX_STDOUT_EMIT_BYTES) {
+          this.outOffset = st.size;
+          if (!this.outTruncated) {
+            this.outTruncated = true;
+            emit(`\n…（输出超过 ${MAX_STDOUT_EMIT_BYTES / (1024 * 1024)} MiB，已截断显示；完整输出在 ${this.outFile}）\n`);
+          }
+        } else {
+          fd = fs.openSync(this.outFile, 'r');
+          const limit = Math.min(st.size, MAX_STDOUT_EMIT_BYTES);
+          while (this.outOffset < limit) {
+            const len = Math.min(limit - this.outOffset, 4 * 1024 * 1024);
+            const buf = Buffer.alloc(len);
+            const read = fs.readSync(fd, buf, 0, len, this.outOffset);
+            if (!read) break;
+            this.outOffset += read;
+            emit(this.outDecoder.write(buf.subarray(0, read)));
+          }
+          if (st.size > MAX_STDOUT_EMIT_BYTES) {
+            this.outOffset = st.size;
+            if (!this.outTruncated) {
+              this.outTruncated = true;
+              emit(`\n…（输出超过 ${MAX_STDOUT_EMIT_BYTES / (1024 * 1024)} MiB，已截断显示；完整输出在 ${this.outFile}）\n`);
+            }
+          }
         }
       }
     } catch { /* 文件还不存在 */ }
@@ -265,12 +341,13 @@ export class CpvizDebugSession extends LoggingDebugSession {
   // ------------------------------------------------------------ 事件
   private onNotify(r: MIRecord) {
     if (r.cls === 'thread-group-started' && r.data?.pid) this.inferiorPid = parseInt(r.data.pid as string, 10);
-    if (r.cls === 'thread-group-exited') this.inferiorAlive = false;
+    if (r.cls === 'thread-group-exited') { this.inferiorAlive = false; this.inferiorPid = undefined; }
     if (r.cls === 'breakpoint-modified' && r.data?.bkpt) {
-      const bk = r.data.bkpt as MITuple;
-      const id = bk.number as string;
-      const previous = this.bpStates.get(id);
-      if (previous) {
+      const rawBk = r.data.bkpt;
+      const bk = (Array.isArray(rawBk) ? rawBk[0] : rawBk) as MITuple | undefined;
+      const id = bk?.number as string | undefined;
+      const previous = id ? this.bpStates.get(id) : undefined;
+      if (bk && id && previous) {
         const bp = this.breakpointFromGdb(bk, previous.line);
         this.bpStates.set(id, bp);
         this.userBpCount = [...this.bpStates.values()].filter(b => b.verified).length;
@@ -281,34 +358,53 @@ export class CpvizDebugSession extends LoggingDebugSession {
 
   private async onExec(r: MIRecord) {
     if (r.cls === 'running') {
+      this.stopSnapCache.clear();
       if (this.phase === 'stopped') this.phase = 'running';
       this.custom('cpviz/running', { phase: this.phase });
       return;
     }
     if (r.cls !== 'stopped') return;
+    this.clearPauseTimer();
     const d = r.data ?? {};
     const reason = (d.reason as string) ?? '';
     const thread = parseInt((d['thread-id'] as string) ?? '1', 10) || 1;
     this.stopThread = thread;
     this.frames.clear();
     this.vars.reset();
+    this.stopSnapCache.clear();
     try {
       if (reason.startsWith('exited')) {
         await this.onExited(reason === 'exited' ? parseInt(d['exit-code'] as string, 8) : 0, reason === 'exited-signalled' ? (d['signal-name'] as string) : undefined);
         return;
       }
       if (this.phase === 'startMain' && this.startAction) {
+        // main 之前（全局静态构造阶段）发生异常/信号时不要吞掉崩溃，直接停下报告
+        if (reason === 'signal-received') {
+          this.startAction = null;
+          this.phase = 'stopped';
+          await this.enableUserBps(true);
+          this.flushStdout();
+          this.sendStoppedSignal(thread, d['signal-name'] as string);
+          return;
+        }
         const act = this.startAction;
         this.startAction = null;
         if (act.kind === 'record') {
+          const timeoutMs = Math.max(30000, ((this.args.maxSeconds ?? 10) + 15) * 1000);
           await this.gdb.py('cpviz-trace-start', {
             mode: 'record', out: this.traceFile.replace(/\\/g, '/'), maxSteps: this.args.maxSteps ?? 50000,
             maxSeconds: this.args.maxSeconds ?? 10, subs: this.args.subs ?? {},
-          });
+          }, timeoutMs);
           this.phase = 'recording';
           this.custom('cpviz/recording', { started: true });
         } else {
-          await this.gdb.py('cpviz-trace-start', { mode: 'replay', target: act.target });
+          const replayArgs: Record<string, unknown> = { mode: 'replay', target: act.target };
+          if (act.targetLine !== undefined) replayArgs.targetLine = act.targetLine;
+          if (act.targetHitCount !== undefined) replayArgs.targetHitCount = act.targetHitCount;
+          if (act.expectLine !== undefined) replayArgs.expectLine = act.expectLine;
+          if (act.expectFunc !== undefined) replayArgs.expectFunc = act.expectFunc;
+          if (act.expectDepth !== undefined) replayArgs.expectDepth = act.expectDepth;
+          await this.gdb.py('cpviz-trace-start', replayArgs, 30000);
           this.replayTarget = act.target;
           this.phase = 'replaying';
         }
@@ -316,7 +412,6 @@ export class CpvizDebugSession extends LoggingDebugSession {
         return;
       }
       if (this.phase === 'recording') {
-        // 程序还没结束就停下：达到录制上限（或遇到信号）
         const info = await this.finishRecording();
         const sig = reason === 'signal-received' ? (d['signal-name'] as string) : undefined;
         this.phase = 'stopped';
@@ -332,8 +427,16 @@ export class CpvizDebugSession extends LoggingDebugSession {
         this.phase = 'stopped';
         this.flushStdout();
         if (!st.done && reason === 'signal-received') { this.sendStoppedSignal(thread, d['signal-name'] as string); return; }
-        this.sendStopped(thread, 'step', `已回放到第 ${this.replayTarget} 步`);
-        this.custom('cpviz/replayed', { step: this.replayTarget, done: st.done });
+        const desc = st.diverged
+          ? `重放第 ${this.replayTarget} 步出现偏差（预期 ${st.expectFunc ?? '?'}:${st.expectLine ?? '?'}，实际 ${st.actualFunc ?? '?'}:${st.actualLine ?? '?'}）`
+          : `已回放到第 ${this.replayTarget} 步`;
+        if (st.diverged) this.out(desc + '。程序可能依赖随机数、时间或未定义行为。', 'stderr');
+        this.sendStopped(thread, 'step', desc);
+        this.custom('cpviz/replayed', {
+          step: this.replayTarget, done: st.done, diverged: !!st.diverged,
+          actualLine: st.actualLine, actualFunc: st.actualFunc, actualDepth: st.actualDepth,
+          expectLine: st.expectLine, expectFunc: st.expectFunc,
+        });
         return;
       }
       this.phase = 'stopped';
@@ -372,12 +475,16 @@ export class CpvizDebugSession extends LoggingDebugSession {
   }
 
   private async onExited(code: number, signal?: string) {
+    this.clearPauseTimer();
     this.inferiorAlive = false;
+    this.inferiorPid = undefined;
     this.flushStdout(true);
     if (this.phase === 'recording') {
       const info = await this.finishRecording();
       this.phase = 'exited';
       this.out(`录制完成：${info.count} 步。可以在 CP-VIZ 面板拖动时间线回看，或“重放到此步”。`);
+      // 通知 VS Code 被调进程已退出（但不发 TerminatedEvent，以保留会话供随时重放）
+      this.sendEvent(new ExitedEvent(code));
       return;
     }
     if (this.phase === 'replaying') {
@@ -385,14 +492,18 @@ export class CpvizDebugSession extends LoggingDebugSession {
       await this.enableUserBps(true);
       this.phase = 'exited';
       this.out(`程序在到达第 ${this.replayTarget} 步之前就结束了。程序的行为可能依赖随机数或时间，请改成固定种子后重新录制。`, 'stderr');
-      this.custom('cpviz/replayed', { step: this.replayTarget, done: false });
+      this.custom('cpviz/replayed', { step: this.replayTarget, done: false, diverged: true });
+      this.sendEvent(new ExitedEvent(code));
       return;
     }
     this.phase = 'exited';
     if (signal) this.out(`程序被信号 ${signal} 终止：${SIGNALS[signal] ?? ''}`, 'stderr');
     else this.out(`程序已结束，返回值 ${code}${code !== 0 ? '（非 0：可能是 main 末尾 return 了其他值，或异常退出）' : ''}`);
     this.custom('cpviz/exited', { code, signal });
-    if (this.traceLoaded) return;    // 有轨迹时保留会话，便于回放
+    if (this.traceLoaded) {
+      this.sendEvent(new ExitedEvent(code));
+      return;    // 有轨迹时保留会话，便于回放
+    }
     this.sendEvent(new ExitedEvent(code));
     this.sendEvent(new TerminatedEvent());
   }
@@ -429,9 +540,16 @@ export class CpvizDebugSession extends LoggingDebugSession {
     return info;
   }
 
-  async replayTo(step: number) {
+  async replayTo(req: number | { step: number; targetLine?: number; targetHitCount?: number; expectLine?: number; expectFunc?: string; expectDepth?: number }) {
+    const step = typeof req === 'number' ? req : req.step;
+    const opts: { targetLine?: number; targetHitCount?: number; expectLine?: number; expectFunc?: string; expectDepth?: number } =
+      typeof req === 'number' ? {} : req;
     this.traceLoaded = true;
-    this.startAction = { kind: 'replay', target: step };
+    this.startAction = {
+      kind: 'replay', target: step,
+      targetLine: opts.targetLine, targetHitCount: opts.targetHitCount,
+      expectLine: opts.expectLine, expectFunc: opts.expectFunc, expectDepth: opts.expectDepth,
+    };
     this.phase = 'startMain';
     await this.disableUserBps();
     await this.gdb.send('-break-insert -t main');
@@ -450,8 +568,11 @@ export class CpvizDebugSession extends LoggingDebugSession {
   }
 
   protected async setBreakPointsRequest(response: DebugProtocol.SetBreakpointsResponse, args: DebugProtocol.SetBreakpointsArguments): Promise<void> {
-    const file = path.basename(args.source.path ?? args.source.name ?? '');
-    const old = this.bps.get(file) ?? [];
+    const rawPath = args.source.path ?? args.source.name ?? '';
+    const bpKey = args.source.path ? normalizePathKey(args.source.path) : path.basename(rawPath).toLowerCase();
+    // ASCII 全路径可消除同名头文件/源文件冲突；含非 ASCII 时回退 basename 兼容 Windows GDB
+    const gdbFile = args.source.path && isAscii(args.source.path) ? args.source.path.replace(/\\/g, '/') : path.basename(rawPath);
+    const old = this.bps.get(bpKey) ?? [];
     if (old.length) { try { await this.gdb.send('-break-delete ' + old.join(' ')); } catch { /* ignore */ } }
     for (const id of old) this.bpStates.delete(id);
     const ids: string[] = [];
@@ -459,12 +580,17 @@ export class CpvizDebugSession extends LoggingDebugSession {
     for (const b of args.breakpoints ?? []) {
       let cmd = '-break-insert -f';
       if (b.condition) cmd += ' -c ' + miQuote(b.condition);
-      if (b.hitCondition && /^\d+$/.test(b.hitCondition.trim())) cmd += ' -i ' + Math.max(0, parseInt(b.hitCondition, 10) - 1);
-      cmd += ' ' + miQuote(`${file}:${b.line}`);
+      if (b.hitCondition) {
+        const hm = /^(?:==|>=)?\s*(\d+)$/.exec(b.hitCondition.trim());
+        if (hm) cmd += ' -i ' + Math.max(0, parseInt(hm[1], 10) - 1);
+      }
+      cmd += ' ' + miQuote(`${gdbFile}:${b.line}`);
       try {
         const r = await this.gdb.send(cmd);
-        const bk = r.data.bkpt as MITuple;
-        const id = bk.number as string;
+        const rawBk = r.data.bkpt;
+        const bk = (Array.isArray(rawBk) ? rawBk[0] : rawBk) as MITuple | undefined;
+        const id = bk?.number as string | undefined;
+        if (!bk || !id) throw new Error('GDB 返回了无效的断点信息');
         ids.push(id);
         const bp = this.breakpointFromGdb(bk, b.line);
         this.bpStates.set(id, bp);
@@ -478,7 +604,7 @@ export class CpvizDebugSession extends LoggingDebugSession {
         result.push(bp);
       }
     }
-    this.bps.set(file, ids);
+    this.bps.set(bpKey, ids);
     this.userBpCount = [...this.bpStates.values()].filter(b => b.verified).length;
     response.body = { breakpoints: result };
     this.sendResponse(response);
@@ -521,7 +647,6 @@ export class CpvizDebugSession extends LoggingDebugSession {
       const d = await this.gdb.send(`-stack-info-depth --thread ${args.threadId}`);
       total = parseInt(d.data.depth as string, 10);
       if (!Number.isInteger(total) || total < 0) throw new Error('GDB 返回了无效的调用栈深度');
-      // VS Code 会请求下一页，辅助线程也可能没有栈帧；GDB 不接受超出栈底的起始帧。
       let list: any[] = [];
       if (start < total) {
         const end = Math.min(total - 1, start + levels - 1);
@@ -586,7 +711,15 @@ export class CpvizDebugSession extends LoggingDebugSession {
     try {
       await this.selectThread(ref.thread);
       if (ref.scope) {
-        const snap = await this.gdb.py('cpviz-snapshot', { frame: ref.level, globals: ref.scope === 'global' });
+        const cacheKey = `${ref.thread}:${ref.level}:${ref.scope}`;
+        let snap = this.stopSnapCache.get(cacheKey);
+        if (!snap) {
+          snap = await this.gdb.py('cpviz-snapshot', { frame: ref.level, globals: ref.scope === 'global' });
+          this.stopSnapCache.set(cacheKey, snap);
+          if (ref.scope === 'global' && snap?.locals) {
+            this.stopSnapCache.set(`${ref.thread}:${ref.level}:local`, snap);
+          }
+        }
         const list = ref.scope === 'global' ? snap.globals : snap.locals;
         for (const m of list) out.push(this.toVariable(m, { thread: ref.thread, level: ref.level, path: [] }, null, m.name, ref.scope));
       } else {
@@ -594,7 +727,6 @@ export class CpvizDebugSession extends LoggingDebugSession {
         const isSeq = SEQ_KINDS.has(ref.kind ?? '');
         let start = 0, n = 200;
         if (ref.rangeStart !== undefined) {
-          // “更多”节点：VS Code 按 indexedVariables 分块来取
           start = ref.rangeStart + (args.start ?? 0);
           n = args.count ?? Math.min(100, (ref.rangeEnd ?? start) - start);
         } else if (isSeq) {
@@ -633,6 +765,7 @@ export class CpvizDebugSession extends LoggingDebugSession {
       const r = await this.gdb.py('cpviz-set-variable', {
         frame: ref.level, scope: ref.scope, name: args.name, value: args.value,
       });
+      this.stopSnapCache.clear();
       response.body = { value: r.text ?? r.value };
       this.sendResponse(response);
     } catch (e: any) {
@@ -668,6 +801,7 @@ export class CpvizDebugSession extends LoggingDebugSession {
   // ------------------------------------------------------------ 执行控制
   private async exec(response: DebugProtocol.Response, cmd: string) {
     try {
+      this.stopSnapCache.clear();
       this.phase = 'running';
       await this.gdb.send(cmd);
       this.sendResponse(response);
@@ -677,7 +811,7 @@ export class CpvizDebugSession extends LoggingDebugSession {
     }
   }
 
-  protected continueRequest(response: DebugProtocol.ContinueResponse, args: DebugProtocol.ContinueArguments): void {
+  protected continueRequest(response: DebugProtocol.ContinueResponse, _args: DebugProtocol.ContinueArguments): void {
     response.body = { allThreadsContinued: true };
     if (this.phase === 'exited') {
       this.sendErrorResponse(response, { id: 1005, format: '程序已经结束。可以在 CP-VIZ 面板“重放到此步”，或重新开始调试。', showUser: true });
@@ -692,23 +826,40 @@ export class CpvizDebugSession extends LoggingDebugSession {
   protected async pauseRequest(response: DebugProtocol.PauseResponse): Promise<void> {
     this.sendResponse(response);
     this.pauseRequested = true;
+    this.clearPauseTimer();
     if (this.asyncMode) {
       this.gdb.sendNow('-exec-interrupt');
-      // 某些 Windows 版 GDB 接受了 mi-async 却停不下来：1.5 秒内没停就换一种方式
-      setTimeout(() => { if (this.phase === 'running' || this.phase === 'recording') this.interruptFallback(); }, 1500);
+      // 某些 Windows 版 GDB 接受了 mi-async 却无法中断死循环：600ms 后改用 DebugBreakProcess
+      this.pauseTimer = setTimeout(() => {
+        this.pauseTimer = undefined;
+        if (this.phase === 'running' || this.phase === 'recording' || this.phase === 'replaying') {
+          void this.interruptFallback();
+        }
+      }, 600);
       return;
     }
-    this.interruptFallback();
+    void this.interruptFallback();
   }
 
-  private interruptFallback() {
+  private async interruptFallback() {
     const pid = this.inferiorPid;
-    if (!pid) return;
+    if (!pid || !this.inferiorAlive) return;
     if (process.platform === 'win32') {
-      // 没有异步模式时，用 DebugBreakProcess 让程序停下
-      const ps = `$s='[DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(int a,bool b,int c);[DllImport("kernel32.dll")] public static extern bool DebugBreakProcess(IntPtr h);';` +
-        `$t=Add-Type -MemberDefinition $s -Name K -Namespace W -PassThru;$h=$t::OpenProcess(0x1F0FFF,$false,${pid});[void]$t::DebugBreakProcess($h)`;
-      try { require('child_process').spawn('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true }); } catch { /* ignore */ }
+      const helper = this.breakHelperPromise ? await this.breakHelperPromise : null;
+      if (!this.inferiorAlive || this.inferiorPid !== pid) return;
+      if (helper && fs.existsSync(helper)) {
+        try {
+          const p = spawn(helper, [String(pid)], { windowsHide: true, stdio: 'ignore' });
+          p.on('error', () => { /* ignore */ });
+          return;
+        } catch { /* fall through to PowerShell */ }
+      }
+      const ps = `$s='[DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(int a,bool b,int c);[DllImport("kernel32.dll")] public static extern bool DebugBreakProcess(IntPtr h);[DllImport("kernel32.dll")] public static extern bool CloseHandle(IntPtr h);';` +
+        `$t=Add-Type -MemberDefinition $s -Name K -Namespace W -PassThru;$h=$t::OpenProcess(0x1F0FFF,$false,${pid});if($h -ne [IntPtr]::Zero){[void]$t::DebugBreakProcess($h);[void]$t::CloseHandle($h)}`;
+      try {
+        const p = spawn('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, stdio: 'ignore' });
+        p.on('error', () => { /* ignore */ });
+      } catch { /* ignore */ }
     } else {
       try { process.kill(pid, 'SIGINT'); } catch { /* ignore */ }
     }
@@ -728,14 +879,33 @@ export class CpvizDebugSession extends LoggingDebugSession {
   private async stopAll() {
     if (this.terminating) return;
     this.terminating = true;
+    this.clearPauseTimer();
+    const gdbPid = this.gdb.pid;
+    const infPid = this.inferiorPid;
     try {
       if (this.phase === 'running' || this.phase === 'recording' || this.phase === 'replaying') {
-        if (this.asyncMode) this.gdb.sendNow('-exec-interrupt'); else this.interruptFallback();
+        if (this.asyncMode) this.gdb.sendNow('-exec-interrupt');
+        else void this.interruptFallback();
       }
-      if (this.inferiorAlive) await Promise.race([this.gdb.console('kill'), new Promise(r => setTimeout(r, 1500))]);
-      await Promise.race([this.gdb.send('-gdb-exit'), new Promise(r => setTimeout(r, 1000))]);
+      if (this.inferiorAlive) {
+        await Promise.race([this.gdb.console('kill', 300), new Promise(r => setTimeout(r, 300))]);
+      }
+      await Promise.race([this.gdb.send('-gdb-exit', 300), new Promise(r => setTimeout(r, 300))]);
     } catch { /* ignore */ }
-    this.gdb.kill();
+    if (process.platform === 'win32') {
+      // 强制清理进程树，防止 Windows 下孤儿 prog.exe 占满 CPU 或锁住 .exe 文件
+      if (infPid && this.inferiorAlive) {
+        try { const p = spawn('taskkill', ['/F', '/PID', String(infPid)], { windowsHide: true, stdio: 'ignore' }); p.on('error', () => {}); } catch { /* ignore */ }
+      }
+      if (gdbPid && !this.gdb.exited) {
+        try { const p = spawn('taskkill', ['/F', '/T', '/PID', String(gdbPid)], { windowsHide: true, stdio: 'ignore' }); p.on('error', () => {}); } catch { /* ignore */ }
+      }
+      this.gdb.kill(100);
+    } else {
+      this.gdb.kill(300);
+    }
+    this.inferiorAlive = false;
+    this.inferiorPid = undefined;
   }
 
   // ------------------------------------------------------------ 自定义请求（CP-VIZ 面板用）
@@ -769,7 +939,14 @@ export class CpvizDebugSession extends LoggingDebugSession {
           response.body = { ok: true };
           break;
         case 'cpviz/replayTo':
-          await this.replayTo(Math.max(0, args.step | 0));
+          await this.replayTo({
+            step: Math.max(0, args.step | 0),
+            targetLine: typeof args?.targetLine === 'number' ? args.targetLine : undefined,
+            targetHitCount: typeof args?.targetHitCount === 'number' ? args.targetHitCount : undefined,
+            expectLine: typeof args?.expectLine === 'number' ? args.expectLine : undefined,
+            expectFunc: typeof args?.expectFunc === 'string' ? args.expectFunc : undefined,
+            expectDepth: typeof args?.expectDepth === 'number' ? args.expectDepth : undefined,
+          });
           response.body = { ok: true };
           break;
         case 'cpviz/gdb': {

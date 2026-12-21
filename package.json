@@ -2,7 +2,7 @@
 	"name": "cp-visual-debugger",
 	"displayName": "CP Visual Debugger：算法题一键调试与可视化",
 	"description": "为 C++ 算法竞赛设计的调试器：一键编译调试当前文件，大数组默认只取前 10 项不卡死，STL 容器画成数组格、堆树、键值表和图，执行轨迹时间线回看与条件定位，任意步确定性重放。基于 MinGW-w64 / GCC + GDB。",
-	"version": "0.1.5",
+	"version": "0.2.0",
 	"publisher": "cpviz-dev",
 	"license": "MIT",
 	"icon": "resources/icon.png",
@@ -70,6 +70,12 @@
 				"icon": "$(play)"
 			},
 			{
+				"command": "cpviz.runAll",
+				"title": "编译并运行全部 CPH 样例",
+				"category": "CP",
+				"icon": "$(run-all)"
+			},
+			{
 				"command": "cpviz.selectInput",
 				"title": "选择样例输入",
 				"category": "CP"
@@ -83,6 +89,12 @@
 				"command": "cpviz.openPanel",
 				"title": "打开可视化面板",
 				"category": "CP"
+			},
+			{
+				"command": "cpviz.openPanelTab",
+				"title": "在编辑器标签页打开可视化面板",
+				"category": "CP",
+				"icon": "$(open-preview)"
 			},
 			{
 				"command": "cpviz.traceForward",
@@ -109,11 +121,16 @@
 			{
 				"key": "f5",
 				"command": "cpviz.debug",
-				"when": "cpviz.inputEditor && config.cpviz.f5Override"
+				"when": "cpviz.inputEditor && !inDebugMode && config.cpviz.f5Override"
 			},
 			{
 				"key": "ctrl+f5",
 				"command": "cpviz.run",
+				"when": "(editorLangId =~ /^(cpp|c)$/ || cpviz.inputEditor) && !inDebugMode && config.cpviz.f5Override"
+			},
+			{
+				"key": "ctrl+shift+f5",
+				"command": "cpviz.runAll",
 				"when": "(editorLangId =~ /^(cpp|c)$/ || cpviz.inputEditor) && !inDebugMode && config.cpviz.f5Override"
 			},
 			{
@@ -145,6 +162,11 @@
 					"command": "cpviz.run",
 					"when": "resourceLangId =~ /^(cpp|c)$/",
 					"group": "navigation@2"
+				},
+				{
+					"command": "cpviz.runAll",
+					"when": "resourceLangId =~ /^(cpp|c)$/",
+					"group": "navigation@3"
 				}
 			],
 			"commandPalette": [
@@ -342,6 +364,11 @@
 					"default": "",
 					"description": "存放可执行文件、输入输出副本和轨迹的目录。留空使用系统临时目录（Windows 上路径含中文时自动改用 C:\\cpviz-tmp）。"
 				},
+				"cpviz.build.usePch": {
+					"type": "boolean",
+					"default": true,
+					"description": "检测到 #include <bits/stdc++.h> 时自动生成并复用预编译头（.gch），大幅加快后续编译速度。"
+				},
 				"cpviz.view.defaultCount": {
 					"type": "number",
 					"default": 10,
@@ -387,6 +414,26 @@
 					"default": false,
 					"description": "（Windows）在单独的控制台窗口运行程序。"
 				},
+				"cpviz.run.flags": {
+					"type": "string",
+					"default": "-std=c++17 -O2 -Wall -Wextra",
+					"description": "“编译并运行”（Ctrl+F5）与“批量评测全部样例”（Ctrl+Shift+F5）使用的编译参数，默认开启 -O2 贴近真实评测机速度。"
+				},
+				"cpviz.run.diffMode": {
+					"type": "string",
+					"enum": [
+						"token",
+						"exact",
+						"float"
+					],
+					"default": "token",
+					"description": "答案比对模式：token（忽略多余空白与换行，贴近主流 OJ）、exact（逐行严格比对，仅忽略行尾空格）、float（浮点数按相对/绝对误差比对）。"
+				},
+				"cpviz.run.floatEps": {
+					"type": "number",
+					"default": 1e-6,
+					"description": "当 cpviz.run.diffMode 为 float 时允许的最大绝对/相对误差。"
+				},
 				"cpviz.run.timeoutSeconds": {
 					"type": "number",
 					"default": 5,
@@ -405,7 +452,7 @@
 				"cpviz.f5Override": {
 					"type": "boolean",
 					"default": true,
-					"description": "在 C/C++ 文件里，F5 直接编译并调试当前文件，Ctrl+F5 编译并运行。"
+					"description": "在 C/C++ 文件里，F5 直接编译并调试当前文件，Ctrl+F5 编译并运行，Ctrl+Shift+F5 批量运行全部样例。"
 				}
 			}
 		}
@@ -414,7 +461,7 @@
 		"vscode:prepublish": "node esbuild.js --minify",
 		"build": "node esbuild.js",
 		"typecheck": "tsc --noEmit -p .",
-		"test": "npm run build && node test/core-regression.js && node test/core-boundary-regression.js && node test/trace-regression.js && node test/controller-regression.js && node test/controller-edge-regression.js && node test/run-regression.js && node test/cph-regression.js",
+		"test": "npm run build && node test/core-regression.js && node test/core-boundary-regression.js && node test/trace-regression.js && node test/controller-regression.js && node test/controller-edge-regression.js && node test/run-regression.js && node test/cph-regression.js && node test/host-v020-regression.js",
 		"test:panel": "node test/panel-regression.cjs",
 		"test:native": "node test/run-native.cjs",
 		"package": "vsce package --no-dependencies"

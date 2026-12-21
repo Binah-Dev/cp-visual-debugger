@@ -6,7 +6,9 @@ export type SubTable = Record<number, SubEntry[]>;
 const NOT_BASE = new Set(['int', 'long', 'char', 'bool', 'double', 'float', 'short', 'unsigned', 'signed', 'auto',
   'new', 'delete', 'operator', 'return', 'sizeof', 'const', 'static', 'void', 'struct', 'class', 'template', 'typename']);
 
-/** 去掉注释和字符串/字符字面量（保留长度，便于按位置处理） */
+const isHexDigit = (ch: string | undefined) => !!ch && /[\da-fA-F]/.test(ch);
+
+/** 去掉注释、预处理指令和字符串/字符字面量（保留长度，支持 C++14 数字分隔符 1'000 与多行宏） */
 export function stripCode(src: string): string {
   let out = '';
   let i = 0;
@@ -19,27 +21,49 @@ export function stripCode(src: string): string {
       while (i < n && !(src[i] === '*' && src[i + 1] === '/')) { out += src[i] === '\n' ? '\n' : ' '; i++; }
       out += '  '; i += 2;
     } else if (c === '"' || c === '\'') {
+      // C++14 数字分隔符（如 1'000'000、0xFF'FF）：前后均为十六进制数字时不是字符字面量
+      if (c === '\'' && isHexDigit(src[i - 1]) && isHexDigit(src[i + 1])) {
+        out += c; i++;
+        continue;
+      }
       const q = c; out += ' '; i++;
       while (i < n && src[i] !== q && src[i] !== '\n') {
-        if (src[i] === '\\') { out += ' '; i++; }
+        if (src[i] === '\\' && i + 1 < n) { out += ' '; i++; }
         out += ' '; i++;
       }
-      out += ' '; i++;
+      if (i < n && src[i] === q) { out += ' '; i++; }
     } else if (c === '#' && (i === 0 || src[i - 1] === '\n' || /^\s*$/.test(src.slice(src.lastIndexOf('\n', i - 1) + 1, i)))) {
-      while (i < n && src[i] !== '\n') { out += ' '; i++; }
+      while (i < n) {
+        if (src[i] === '\\' && src[i + 1] === '\r' && src[i + 2] === '\n') {
+          out += ' \r\n'; i += 3; continue;
+        }
+        if (src[i] === '\\' && src[i + 1] === '\n') {
+          out += ' \n'; i += 2; continue;
+        }
+        if (src[i] === '\n') break;
+        out += ' '; i++;
+      }
     } else { out += c; i++; }
   }
   return out;
 }
 
 function readBracket(s: string, i: number): [string, number] | null {
-  // s[i] === '['
   let depth = 0;
   for (let j = i; j < s.length; j++) {
     if (s[j] === '[') depth++;
     else if (s[j] === ']') { depth--; if (depth === 0) return [s.slice(i + 1, j), j + 1]; }
   }
   return null;
+}
+
+// 判断标识符之前是否为数组/容器数组声明前缀（如 int dp[N][M]; 或 vector<int> adj[N];）
+const DECL_BUILTIN_RE = /(?:^|[;{}])\s*(?:static\s+|const\s+|constexpr\s+|extern\s+|inline\s+|thread_local\s+|mutable\s+|volatile\s+|unsigned\s+|signed\s+|long\s+|short\s+)*(?:int|long|char|bool|double|float|short|wchar_t|char8_t|char16_t|char32_t|size_t|ssize_t|ptrdiff_t|int8_t|int16_t|int32_t|int64_t|uint8_t|uint16_t|uint32_t|uint64_t|__int128|ll|ull|ld)\s+(?:[A-Za-z_]\w*(?:\s*\[[^\]]*\])*\s*,\s*)*$/;
+const DECL_TEMPLATE_RE = /(?:^|[;{}])\s*(?:static\s+|const\s+|constexpr\s+|extern\s+|inline\s+|thread_local\s+)?(?:(?:std|__gnu_pbds)::\s*)?[A-Za-z_]\w*\s*<[^;{}]*>\s+(?:[A-Za-z_]\w*(?:\s*\[[^\]]*\])*\s*,\s*)*$/;
+const DECL_TEMPLATE_TIGHT_RE = /(?:^|[;{}])\s*(?:static\s+|const\s+|constexpr\s+|extern\s+|inline\s+|thread_local\s+)?(?:(?:std|__gnu_pbds)::\s*)?[A-Za-z_]\w*\s*<[^;{}]*>$/;
+
+function isDeclarationBefore(before: string): boolean {
+  return DECL_BUILTIN_RE.test(before) || DECL_TEMPLATE_RE.test(before) || DECL_TEMPLATE_TIGHT_RE.test(before);
 }
 
 export function scanSubscripts(src: string, maxPerLine = 8): SubTable {
@@ -55,9 +79,14 @@ export function scanSubscripts(src: string, maxPerLine = 8): SubTable {
     while ((m = re.exec(line)) && list.length < maxPerLine) {
       const base = m[1].replace(/\s+/g, '');
       const first = base.split('.')[0];
-      const before = line.slice(0, m.index).trimEnd();
+      const rawBefore = line.slice(0, m.index);
+      const before = rawBefore.trimEnd();
       if (NOT_BASE.has(first) || before.endsWith('->') || /\boperator\s*$/.test(before)) continue;
       if (before.endsWith('.')) continue; // a.b[i] 已经作为整体匹配
+      // 结构化绑定 auto [a, b] / auto&& [a, b] 不是下标
+      if (/\bauto\s*(?:&&|&)?\s*$/.test(before)) continue;
+      // 跳过数组声明（int dp[N][M]; / vector<int> g[N];），避免录制越界下标
+      if (isDeclarationBefore(rawBefore) || isDeclarationBefore(before)) continue;
       let pos = m.index + m[0].length - 1;
       const idxs: string[] = [];
       while (pos < line.length && line[pos] === '[') {
@@ -70,8 +99,6 @@ export function scanSubscripts(src: string, maxPerLine = 8): SubTable {
         while (pos < line.length && line[pos] === ' ') pos++;
       }
       if (!idxs.length) continue;
-      // 结构化绑定 auto [a, b] 不是下标
-      if (/\bauto\s*&?\s*$/.test(before)) continue;
       const key = base + '|' + idxs.join('|');
       if (seen.has(key)) continue;
       seen.add(key);

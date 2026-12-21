@@ -16,7 +16,7 @@ fs.writeFileSync(trace, [{s:0,l:1,d:0,f:'main',e:true,n:['x'],v:{x:'1'}},{s:1,l:
   c.setCursor(1);
   await c.replayAtCursor();
   assert.equal(calls.at(-1).file,a);
-  assert.deepEqual(calls.at(-1).args,{step:1});
+  assert.deepEqual(calls.at(-1).args,{step:1,targetLine:1,targetHitCount:2,expectLine:1,expectFunc:'main',expectDepth:0});
   h.doc.uri.fsPath=b;
   c.onSessionStart(sb);
   assert.equal(c.trace,undefined);

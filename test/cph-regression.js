@@ -119,31 +119,39 @@ async function freshDebugAndRecord() {
   const file = problemFile(h.source);
   writeProblem(file, h.source, [sample('live', '1\n', '2\n')]);
   forbidPicker(h);
-  // CPH persists edits after its debounce; modify during InputManager.read's wait.
-  let timer = setTimeout(() => writeProblem(file, h.source, [sample('live', '15\n', '30\n')]), 200);
-  try { await h.c.startDebug(false); } finally { clearTimeout(timer); }
+  // v0.2.0 reads saved CPH updates immediately without a fixed 650ms sleep.
+  writeProblem(file, h.source, [sample('live', '15\n', '30\n')]);
+  const t0 = Date.now();
+  await h.c.startDebug(false);
+  const readElapsed = Date.now() - t0;
   assert.equal(h.started.length, 1);
   assert.equal(h.started[0].sourceFile, h.source);
   assert.equal(h.started[0].stdinFile, null);
   assert.equal(h.started[0].stdinText, '15\n');
   assert.equal(h.started[0].record, false);
+  assert.ok(readElapsed < 3000, `launch config should not stall on a sleep (took ${readElapsed}ms)`);
 
-  writeProblem(file, h.source, [sample('live', '20\n', '40\n')]);
-  timer = setTimeout(() => writeProblem(file, h.source, [sample('live', '31\n', '62\n')]), 200);
-  try { await h.c.record(); } finally { clearTimeout(timer); }
+  // Verify InputManager.read itself is fast (< 250ms) and picks up updated CPH content immediately.
+  writeProblem(file, h.source, [sample('live', '31\n', '62\n')]);
+  const r0 = Date.now();
+  const choice = await h.c.inputs.resolve(h.source);
+  const readData = await h.c.inputs.read(h.source, choice);
+  const dt = Date.now() - r0;
+  assert.equal(readData.stdinText, '31\n');
+  assert.ok(dt < 250, `CPH read must not sleep 650ms (took ${dt}ms)`);
+
+  await h.c.record();
   assert.equal(h.started.length, 2);
   assert.equal(h.started[1].stdinText, '31\n');
   assert.equal(h.started[1].record, true);
   assert.match(h.started[1].__cpvizInputLabel, /CPH/);
 
-  writeProblem(file, h.source, [sample('live', '40\n', '80\n'), sample('other', '999\n', '1998\n')]);
-  timer = setTimeout(() => writeProblem(file, h.source,
-    [sample('other', '999\n', '1998\n'), sample('live', '44\n', '88\n')]), 200);
-  try { await h.c.startDebug(false); } finally { clearTimeout(timer); }
+  writeProblem(file, h.source, [sample('other', '999\n', '1998\n'), sample('live', '44\n', '88\n')]);
+  await h.c.startDebug(false);
   assert.equal(h.started.length, 3);
   assert.equal(h.started[2].stdinText, '44\n', 'the stable test ID must follow the reordered case');
-  assert.equal(h.started[2].__cpvizInputLabel, 'CPH 样例 2', 'the input label must describe the case index actually read after debounce');
-  console.log('PASS debug and record wait for CPH saves; edits and reordered case labels match the actual input');
+  assert.equal(h.started[2].__cpvizInputLabel, 'CPH 样例 2', 'the input label must describe the case index actually read');
+  console.log('PASS debug and record immediately read fresh CPH edits and reordered case labels with zero sleep');
 }
 
 async function legacyFallbacks() {

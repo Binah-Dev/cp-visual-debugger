@@ -8,7 +8,7 @@
 
 ## 功能
 
-**一键编译调试。** 在 C/C++ 文件里按 <kbd>F5</kbd>：保存、用 `g++ -g -O0` 编译当前文件、接入样例输入、停在断点（没有断点时停在 `main`）。编译错误进“问题”面板。选择过的输入会被记住，点侧栏或状态栏的「输入」可以改。<kbd>Ctrl</kbd>+<kbd>F5</kbd> 是编译并运行，使用 CPH 样例的非空预期输出，或输入文件对应的 `.out` / `.ans` 自动比对答案。
+**一键编译调试与批量评测。** 在 C/C++ 文件里按 <kbd>F5</kbd>：保存、用 `g++ -g -O0` 编译当前文件（支持 `-MMD` 头文件安全缓存与 `<bits/stdc++.h>` 预编译头加速）、接入样例输入、停在断点（没有断点时停在 `main`）。编译错误进“问题”面板。选择过的输入会被记住，点侧栏或状态栏的「输入」可以改。<kbd>Ctrl</kbd>+<kbd>F5</kbd> 使用 `-O2` 编译并运行当前样例，支持 `token` / `exact` / `float` 答案比对；<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F5</kbd> 一次编译并发运行全部 CPH 样例，面板展示 AC/WA/TLE/RE 判定并支持一键调试失败样例。需要宽屏看网格或图时，可运行「CP: 在编辑器标签页打开可视化面板」或在面板标题栏一键弹出。
 
 **搭配 CPH。** 没有手动指定输入时，默认读取当前源文件的 CPH 第一条样例，无需另建 `.in`。点击「输入」可切换到其他 CPH 样例，选择按样例 ID 记忆；每次调试、录制或运行都会重新读取 CPH 保存的最新内容。支持 CPH 自定义保存目录，并按源文件路径区分迁移前后的同名数据。CPH 的卡片选中状态没有公开接口，CP-VIZ 使用自己记住的选择；重放保持录制当时的输入快照。没有 CPH 样例时，继续使用 `.in`、剪贴板或无输入。
 
@@ -58,14 +58,18 @@
 | 设置 | 默认 | 说明 |
 | --- | --- | --- |
 | `cpviz.compiler.path` | `g++` | 编译器路径 |
-| `cpviz.compiler.flags` | `-std=c++17 -g -O0 -Wall -Wextra` | 编译参数 |
+| `cpviz.compiler.flags` | `-std=c++17 -g -O0 -Wall -Wextra` | 调试时的编译参数 |
+| `cpviz.run.flags` | `-std=c++17 -O2 -Wall -Wextra` | 运行与批量评测的编译参数 |
+| `cpviz.run.diffMode` | `token` | 比对模式（`token` / `exact` / `float`） |
+| `cpviz.run.floatEps` | `1e-6` | 浮点比对允许误差 |
+| `cpviz.build.usePch` | `true` | 自动预编译 `<bits/stdc++.h>` 加速编译 |
 | `cpviz.compiler.stackSizeMB` | `256` | Windows 栈大小 |
 | `cpviz.compiler.boundsCheck` | `false` | 越界检查模式 |
 | `cpviz.gdb.path` | 空 | GDB 路径，留空自动查找 |
 | `cpviz.view.defaultCount` | `10` | 默认展开项数 |
 | `cpviz.view.sentinels` | `LLONG_MAX` 等 | 显示为 ∞ 的值 |
 | `cpviz.trace.maxSteps` / `maxSeconds` | `50000` / `10` | 录制上限 |
-| `cpviz.f5Override` | `true` | C/C++ 文件里 F5 / Ctrl+F5 由插件接管 |
+| `cpviz.f5Override` | `true` | C/C++ 文件里 F5 / Ctrl+F5 / Ctrl+Shift+F5 由插件接管 |
 
 也可以在 `launch.json` 里写 `"type": "cpviz"` 的配置（输入 `CP Visual Debugger` 有代码片段）。
 

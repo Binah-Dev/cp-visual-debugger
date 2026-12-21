@@ -1,7 +1,7 @@
 // 执行轨迹存储：读取 tracer 写出的 NDJSON，支持任意步的状态重建、监视、条件定位。不依赖 vscode。
 import * as fs from 'fs';
 
-interface Change { s: number[]; v: (string | undefined)[]; }
+interface Change<T = string | undefined> { s: number[]; v: T[]; }
 interface Bindings { l: Record<string, string>; g: Record<string, string>; }
 
 export interface TraceMeta {
@@ -26,7 +26,7 @@ function lastLE(arr: number[], s: number): number {
   return ans;
 }
 
-function push(map: Map<string, Change>, key: string, s: number, v: string | undefined) {
+function push<T>(map: Map<string, Change<T>>, key: string, s: number, v: T) {
   let c = map.get(key);
   if (!c) { c = { s: [], v: [] }; map.set(key, c); }
   c.s.push(s); c.v.push(v);
@@ -57,6 +57,8 @@ export function numOf(v: string | undefined): number | undefined {
   return Number.isFinite(n) ? n : undefined;
 }
 
+const EMPTY_BINDINGS: Bindings = { l: {}, g: {} };
+
 export class TraceStore {
   lines: number[] = [];
   depth: number[] = [];
@@ -64,18 +66,21 @@ export class TraceStore {
   entry: Uint8Array = new Uint8Array(0);
   fns: string[] = [];
   meta: TraceMeta = { steps: 0, truncated: false, reason: null, seconds: null, exitCode: null, errors: 0 };
-  private locals = new Map<string, Change>();       // `${frameKey}:${name}`
-  private localByName = new Map<string, Change>();  // name -> 跨帧的全部变化
+  private locals = new Map<string, Change>();           // `${frameKey}:${name}`
+  private localByName = new Map<string, Change>();      // name -> 跨帧的全部变化
   private globals = new Map<string, Change>();
-  private subs = new Map<string, Change>();         // 'dist[4]'
+  private subs = new Map<string, Change>();             // 'id|dist[4]' 或旧格式 'dist[4]'
   private subsByBase = new Map<string, Set<string>>();
-  private names = new Map<string, Change>();        // frameKey -> 可见变量名（JSON 数组）
-  private bindings = new Map<string, Change>();
+  private subsByUnscoped = new Map<string, Set<string>>(); // 'dist[4]' -> 所有带作用域的键
+  private names = new Map<string, Change<string[]>>();  // 直接存 JS 数组，零 JSON.parse 开销
+  private bindings = new Map<string, Change<Bindings>>(); // 直接存 JS 对象，零 JSON.parse 开销
+  private bindingSteps: number[] = [];                  // 作用域绑定发生变化的步（稀疏索引）
+  private globalBindings: Record<string, string> = {};  // 兼容增量全局绑定（首步下发后可省去重复）
   private scopedSubs = false;
   private rawNumbers = new Map<string, Change>();
-  private entries = new Map<string, number[]>();    // frameKey -> 进入函数的步
+  private entries = new Map<string, number[]>();        // frameKey -> 进入函数的步
   private lineSteps = new Map<number, number[]>();
-  private changedAt = new Map<number, string[]>();  // step -> 本步记录到的变化键
+  private changedAt = new Map<number, string[]>();      // step -> 本步记录到的变化键
 
   static load(file: string): TraceStore {
     const t = new TraceStore();
@@ -91,7 +96,7 @@ export class TraceStore {
         continue;
       }
       const s = t.lines.length;
-      if (r.s !== s) continue; // 防御：不连续的记录直接丢弃
+      if (r.s !== s) continue;
       t.lines.push(r.l);
       t.depth.push(r.d);
       let fi = fnMap.get(r.f);
@@ -100,17 +105,38 @@ export class TraceStore {
       if (r.e) entryList.push(s);
       const fk = `${r.f}#${r.d}`;
       const ch: string[] = [];
-      if (r.e) { const a = t.entries.get(fk) ?? []; a.push(s); t.entries.set(fk, a); }
-      if (r.n) push(t.names, fk, s, JSON.stringify(r.n));
-      if (r.b) { push(t.bindings, fk, s, JSON.stringify(r.b)); t.scopedSubs = true; }
+      let bindingChanged = false;
+      if (r.e) {
+        const a = t.entries.get(fk) ?? [];
+        a.push(s);
+        t.entries.set(fk, a);
+        bindingChanged = true;
+      }
+      if (Array.isArray(r.n)) { push(t.names, fk, s, r.n as string[]); bindingChanged = true; }
+      if (r.b && typeof r.b === 'object') {
+        const bObj = r.b as { l?: Record<string, string>; g?: Record<string, string> };
+        if (bObj.g && Object.keys(bObj.g).length > 0) {
+          t.globalBindings = { ...t.globalBindings, ...bObj.g };
+        }
+        const merged: Bindings = { l: bObj.l ?? {}, g: bObj.g ? { ...t.globalBindings, ...bObj.g } : t.globalBindings };
+        push(t.bindings, fk, s, merged);
+        t.scopedSubs = true;
+        bindingChanged = true;
+      }
+      if (bindingChanged) t.bindingSteps.push(s);
       if (r.q) for (const [k, v] of Object.entries<string>(r.q)) push(t.rawNumbers, k, s, v);
       if (r.v) for (const [k, v] of Object.entries<string>(r.v)) { push(t.locals, `${fk}:${k}`, s, v); push(t.localByName, k, s, v); ch.push(k); }
       if (r.g) for (const [k, v] of Object.entries<string>(r.g)) { push(t.globals, k, s, v); ch.push(k); }
       if (r.x) for (const [k, v] of Object.entries<string | null>(r.x)) {
         push(t.subs, k, s, v ?? undefined); ch.push(k);
-        const base = k.slice(0, k.indexOf('['));
+        const br = k.indexOf('[');
+        const base = br >= 0 ? k.slice(0, br) : k;
         let set = t.subsByBase.get(base); if (!set) { set = new Set(); t.subsByBase.set(base, set); }
         set.add(k);
+        const sep = k.indexOf('|');
+        const unscoped = sep >= 0 ? k.slice(sep + 1) : k;
+        let uset = t.subsByUnscoped.get(unscoped); if (!uset) { uset = new Set(); t.subsByUnscoped.set(unscoped, uset); }
+        uset.add(k);
       }
       if (ch.length) t.changedAt.set(s, ch);
       let ls = t.lineSteps.get(r.l); if (!ls) { ls = []; t.lineSteps.set(r.l, ls); } ls.push(s);
@@ -136,7 +162,7 @@ export class TraceStore {
     return i < 0 ? 0 : e[i];
   }
 
-  private valueIn(c: Change | undefined, s: number, from = 0): string | undefined {
+  private valueIn<T>(c: Change<T> | undefined, s: number, from = 0): T | undefined {
     if (!c) return undefined;
     const i = lastLE(c.s, s);
     if (i < 0 || c.s[i] < from) return undefined;
@@ -144,24 +170,27 @@ export class TraceStore {
   }
 
   visibleNames(s: number): string[] {
-    const fk = this.frameKey(s);
     if (this.entry[s]) return [];
-    const v = this.valueIn(this.names.get(fk), s, this.since(fk, s));
-    return v ? JSON.parse(v) : [];
+    const fk = this.frameKey(s);
+    return this.valueIn(this.names.get(fk), s, this.since(fk, s)) ?? [];
   }
 
   local(name: string, s: number): string | undefined {
+    if (this.entry[s]) return undefined;
     const fk = this.frameKey(s);
-    if (!this.visibleNames(s).includes(name)) return undefined;
-    return this.valueIn(this.locals.get(`${fk}:${name}`), s, this.since(fk, s));
+    const from = this.since(fk, s);
+    const vis = this.valueIn(this.names.get(fk), s, from);
+    if (!vis || !vis.includes(name)) return undefined;
+    return this.valueIn(this.locals.get(`${fk}:${name}`), s, from);
   }
 
   global(name: string, s: number): string | undefined { return this.valueIn(this.globals.get(name), s); }
 
   private bindingsAt(s: number): Bindings {
     const fk = this.frameKey(s);
-    const v = this.valueIn(this.bindings.get(fk), s, this.since(fk, s));
-    return v ? JSON.parse(v) : { l: {}, g: {} };
+    const b = this.valueIn(this.bindings.get(fk), s, this.since(fk, s));
+    if (b) return b;
+    return this.scopedSubs ? { l: {}, g: this.globalBindings } : EMPTY_BINDINGS;
   }
 
   private numberAt(key: string, s: number, displayed: string | undefined): string | undefined {
@@ -180,6 +209,12 @@ export class TraceStore {
     }
     const displayed = this.valueIn(this.subs.get(key), s);
     return raw ? this.numberAt(key, s, displayed) : displayed;
+  }
+
+  hitCountAt(line: number, s: number): number {
+    const arr = this.lineSteps.get(line);
+    if (!arr || !arr.length) return 0;
+    return lastLE(arr, s) + 1;
   }
 
   hitsUpTo(s: number): Record<number, number> {
@@ -206,7 +241,14 @@ export class TraceStore {
   state(s: number): TraceState {
     const info = this.info(s);
     const ch = new Set(this.changedAt.get(s) ?? []);
-    const locals = this.visibleNames(s).map(name => ({ name, value: this.local(name, s) ?? '?', changed: ch.has(name) }));
+    const fk = this.frameKey(s);
+    const from = this.since(fk, s);
+    const vis = this.entry[s] ? [] : (this.valueIn(this.names.get(fk), s, from) ?? []);
+    const locals = vis.map(name => ({
+      name,
+      value: this.valueIn(this.locals.get(`${fk}:${name}`), s, from) ?? '?',
+      changed: ch.has(name),
+    }));
     const globals: TraceState['globals'] = [];
     for (const [name, c] of this.globals) {
       const v = this.valueIn(c, s);
@@ -283,27 +325,86 @@ export class TraceStore {
 
   isSimpleKey(expr: string): boolean { return /^(?:::)?[A-Za-z_]\w*$/.test(expr.trim()) || /^(?:::)?[A-Za-z_][\w.]*(\[-?\d+\])+$/.test(expr.replace(/\s+/g, '')); }
 
-  /** 表达式的每一次变化：[步, 新值] */
+  /** 表达式的每一次变化：[步, 新值]（对带作用域的简单标量/常量下标也走稀疏快速路径） */
   changesOf(expr: string, limit = 5000): [number, string][] {
     const e = expr.replace(/\s+/g, '');
     const out: [number, string][] = [];
-    if (!this.scopedSubs && /^[A-Za-z_][\w.]*(\[-?\d+\])+$/.test(e)) {
-      const c = this.subs.get(e);
-      if (c) for (let i = 0; i < c.s.length && out.length < limit; i++) { const v = c.v[i]; if (v !== undefined) out.push([c.s[i], v]); }
-      return out;
-    }
-    if (!this.scopedSubs && /^[A-Za-z_]\w*$/.test(e)) {
-      const lc = this.localByName.get(e);
-      const gc = this.globals.get(e);
-      const merged: [number, string][] = [];
-      if (lc) for (let i = 0; i < lc.s.length; i++) { const v = lc.v[i]; if (v !== undefined) merged.push([lc.s[i], v]); }
-      if (gc) for (let i = 0; i < gc.s.length; i++) { const v = gc.v[i]; if (v !== undefined) merged.push([gc.s[i], v]); }
-      merged.sort((a, b) => a[0] - b[0]);
+    if (!this.length) return out;
+
+    // 稀疏快速路径 1：常量下标（支持带作用域的 a[0] 与 ::a[0]）
+    if (/^(?:::)?[A-Za-z_][\w.]*(\[-?\d+\])+$/.test(e)) {
+      const globalOnly = e.startsWith('::');
+      const unscoped = e.replace(/^::/, '');
+      const scopedKeys = this.subsByUnscoped.get(unscoped);
+      if (!scopedKeys || !scopedKeys.size) return out;
+      if (!this.scopedSubs) {
+        const c = this.subs.get(unscoped);
+        if (c) for (let i = 0; i < c.s.length && out.length < limit; i++) { const v = c.v[i]; if (v !== undefined) out.push([c.s[i], v]); }
+        return out;
+      }
+      const stepSet = new Set<number>();
+      let hasLocal = false;
+      for (const k of scopedKeys) {
+        if (globalOnly && !k.startsWith('G:')) continue;
+        if (!k.startsWith('G:')) hasLocal = true;
+        const c = this.subs.get(k);
+        if (c) for (const st of c.s) stepSet.add(st);
+      }
+      if (!stepSet.size) return out;
+      if (hasLocal || (!globalOnly && scopedKeys.size > 1)) {
+        for (const st of this.bindingSteps) stepSet.add(st);
+      }
+      const steps = [...stepSet].sort((a, b) => a - b);
       let prev: string | undefined;
-      for (const [s, v] of merged) { if (v !== prev) out.push([s, v]); prev = v; if (out.length >= limit) break; }
+      for (const s of steps) {
+        const v = this.resolve(e, s);
+        if (v !== undefined && v !== prev) { out.push([s, v]); if (out.length >= limit) break; }
+        prev = v;
+      }
       return out;
     }
-    // 下标里有变量：逐步求值
+
+    // 稀疏快速路径 2：标量变量或容器 .size()（支持 ::x 与带作用域局部变量）
+    const sizeMatch = /^((?:::)?[A-Za-z_]\w*)\.size\(\)$/.exec(e);
+    const scalarTarget = sizeMatch ? sizeMatch[1] : (/^(?:::)?[A-Za-z_]\w*$/.test(e) ? e : null);
+    if (scalarTarget) {
+      const globalOnly = scalarTarget.startsWith('::');
+      const name = scalarTarget.replace(/^::/, '');
+      const gc = this.globals.get(name);
+      const lc = globalOnly ? undefined : this.localByName.get(name);
+      if (!gc && !lc) return out;
+      if (globalOnly) {
+        let prev: string | undefined;
+        for (let i = 0; i < gc!.s.length && out.length < limit; i++) {
+          const s = gc!.s[i];
+          const v = sizeMatch ? this.resolve(e, s) : gc!.v[i];
+          if (v !== undefined && v !== prev) out.push([s, v]);
+          prev = v;
+        }
+        return out;
+      }
+      const stepSet = new Set<number>();
+      if (lc) for (const st of lc.s) stepSet.add(st);
+      if (gc) for (const st of gc.s) stepSet.add(st);
+      if (lc) {
+        // 函数进入/返回/作用域切换可能改变同名局部与全局变量的可见性
+        for (const st of this.bindingSteps) stepSet.add(st);
+        // 返回父帧也可能改变当前帧
+        for (let s = 1; s < this.length; s++) {
+          if (this.depth[s] !== this.depth[s - 1] || this.fnIdx[s] !== this.fnIdx[s - 1]) stepSet.add(s);
+        }
+      }
+      const steps = [...stepSet].sort((a, b) => a - b);
+      let prev: string | undefined;
+      for (const s of steps) {
+        const v = this.resolve(e, s);
+        if (v !== undefined && v !== prev) { out.push([s, v]); if (out.length >= limit) break; }
+        prev = v;
+      }
+      return out;
+    }
+
+    // 动态下标（如 dist[u]）：逐步求值
     let prev: string | undefined;
     const n = Math.min(this.length, 200000);
     for (let s = 0; s < n && out.length < limit; s++) {
@@ -314,20 +415,26 @@ export class TraceStore {
     return out;
   }
 
-  /** 条件定位：从 from 之后找“条件由假变真”的第一步，到末尾后从头回绕 */
+  /** 条件定位：从 from 之后找“条件由假变真”的第一步，到末尾后从头回绕（缓存上一步结果，避免重复求值） */
   gotoCond(cond: string, from: number): { step: number; wrapped: boolean } | { error: string } {
     const m = /^(.+?)\s*(==|!=|<=|>=|<|>)\s*(.+)$/.exec(cond.trim());
     if (!m) return { error: '条件写法：goto 表达式 运算符 值，例如 goto u == 4、goto dist[5] != INF' };
     const op = CMP[m[2]];
-    const raw = !/^(?:-?INF|-?∞)$/.test(m[1].trim()) && !/^(?:-?INF|-?∞)$/.test(m[3].trim());
+    const lhs = m[1].trim(), rhs = m[3].trim();
+    const raw = !/^(?:-?INF|-?∞)$/.test(lhs) && !/^(?:-?INF|-?∞)$/.test(rhs);
     const test = (s: number) => {
-      const a = comparisonNumber(this.resolve(m[1], s, raw)), b = comparisonNumber(this.resolve(m[3], s, raw));
+      const a = comparisonNumber(this.resolve(lhs, s, raw)), b = comparisonNumber(this.resolve(rhs, s, raw));
       return a !== undefined && b !== undefined && op(a, b);
     };
     const T = this.length;
+    if (!T) return { error: '轨迹为空' };
+    let prev = from >= 0 && from < T ? test(from) : false;
     for (let k = 1; k <= T; k++) {
       const s = (from + k) % T;
-      if (test(s) && (s === 0 || !test(s - 1))) return { step: s, wrapped: s <= from };
+      if (s === 0) prev = false;
+      const cur = test(s);
+      if (cur && !prev) return { step: s, wrapped: s <= from };
+      prev = cur;
     }
     return { error: '整条轨迹里没有满足这个条件的步（注意：轨迹只记录了标量变量、容器大小和源码里出现过的下标位置）' };
   }

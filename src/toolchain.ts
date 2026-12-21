@@ -5,6 +5,12 @@ import * as path from 'path';
 
 const isWin = process.platform === 'win32';
 
+/** Windows 下大小写不敏感的路径规范键 */
+export function normalizePathKey(p: string): string {
+  const resolved = path.resolve(p);
+  return isWin ? resolved.toLowerCase() : resolved;
+}
+
 export function findOnPath(name: string): string | undefined {
   const exts = isWin ? (process.env.PATHEXT || '.EXE;.CMD;.BAT').split(';').map(e => e.toLowerCase()) : [''];
   const dirs = (process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
@@ -75,24 +81,35 @@ export function printerDirs(compilerPath: string): string[] {
 
 export interface GdbCheck { ok: boolean; python: boolean; version?: string; message?: string; }
 
-const cache = new Map<string, GdbCheck>();
+// 只缓存已确认 ok && python 的结果，且绑定二进制 mtime，绝不把 python:false 永久锁死在内存里
+const cache = new Map<string, { mtimeMs: number; result: GdbCheck }>();
 
-export function checkGdb(gdbPath: string): Promise<GdbCheck> {
-  const hit = cache.get(gdbPath);
-  if (hit) return Promise.resolve(hit);
+function fileMtime(p: string): number {
+  try { return fs.statSync(p).mtimeMs; } catch { return -1; }
+}
+
+export function checkGdb(gdbPath: string, force = false): Promise<GdbCheck> {
+  const mtime = fileMtime(gdbPath);
+  if (!force) {
+    const hit = cache.get(gdbPath);
+    if (hit && hit.mtimeMs === mtime) return Promise.resolve(hit.result);
+  }
   return new Promise(resolve => {
     execFile(gdbPath, ['-nx', '-q', '-batch', '-ex', 'python print("cpviz-py-ok")', '-ex', 'show version'],
       { timeout: 15000, windowsHide: true }, (err, stdout, stderr) => {
         const text = String(stdout) + String(stderr);
         if (err && !text) {
-          const r = { ok: false, python: false, message: `无法运行 GDB（${gdbPath}）：${err.message}` };
-          resolve(r);
+          resolve({ ok: false, python: false, message: `无法运行 GDB（${gdbPath}）：${err.message}` });
           return;
         }
         const m = /GNU gdb[^\n]*?(\d+\.\d+[\w.-]*)/.exec(text);
         const r: GdbCheck = { ok: true, python: text.includes('cpviz-py-ok'), version: m?.[1] };
-        if (!r.python) r.message = '这个 GDB 没有编译 Python 支持，可视化、查询和轨迹录制不可用。推荐安装 MSYS2 的 UCRT64 工具链（pacman -S mingw-w64-ucrt-x86_64-gdb）。';
-        cache.set(gdbPath, r);
+        if (!r.python) {
+          r.message = '这个 GDB 没有编译 Python 支持，可视化、查询和轨迹录制不可用。推荐安装 MSYS2 的 UCRT64 工具链（pacman -S mingw-w64-ucrt-x86_64-gdb）。';
+          cache.delete(gdbPath);
+        } else {
+          cache.set(gdbPath, { mtimeMs: mtime, result: r });
+        }
         resolve(r);
       });
   });
