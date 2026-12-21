@@ -78,10 +78,13 @@ jobs:
           '
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: CP Visual Debugger ${{ steps.meta.outputs.tag }}
-          body_path: RELEASE_NOTES.md
-          generate_release_notes: true
-          files: cp-visual-debugger-*.vsix
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "CP Visual Debugger $TAG" --notes-file RELEASE_NOTES.md
+            gh release upload "$TAG" cp-visual-debugger-*.vsix --clobber
+          else
+            gh release create "$TAG" cp-visual-debugger-*.vsix --title "CP Visual Debugger $TAG" --notes-file RELEASE_NOTES.md
+          fi

@@ -18,7 +18,7 @@ const run=async()=>{const before=h.requests.length;await c.runOnly();await waitF
   const beforeWrong=c.log.length;fs.writeFileSync(answer,'85\n');await run();
   assert(c.log.slice(beforeWrong).some(e=>e.text.includes('答案错误')&&e.text.includes('期望：85')&&e.text.includes('实际：84')));
   console.log('PASS repeated run reports the differing answer line');
-  const beforeTimeout=c.log.length;fs.writeFileSync(source,'int main(){for(;;){}}\n');await run();
+  const beforeTimeout=c.log.length;fs.writeFileSync(source,'int main(){volatile int stop=0;while(!stop){}}\n');await run();
   assert(c.log.slice(beforeTimeout).some(e=>e.text.includes('运行超过')&&e.type==='err'));
   console.log('PASS infinite loop is terminated at configured timeout');
   fs.writeFileSync(source,program);fs.writeFileSync(answer,'84\n');const beforeRecovery=c.log.length;await run();

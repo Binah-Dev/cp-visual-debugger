@@ -175,7 +175,7 @@ function fileMtime(file: string): number {
 }
 
 /** 解析 GCC -MMD -MF 生成的 Makefile 依赖文件 */
-export function parseDepFile(depPath: string): string[] {
+export function parseDepFile(depPath: string, baseDir?: string): string[] {
   let raw: string;
   try { raw = fs.readFileSync(depPath, 'utf8'); } catch { return []; }
   // 合并续行符 `\<CR>?<LF>`
@@ -196,7 +196,7 @@ export function parseDepFile(depPath: string): string[] {
     } else cur += ch;
   }
   if (cur) deps.push(cur);
-  return [...new Set(deps.map(d => path.resolve(d)))];
+  return [...new Set(deps.map(d => (baseDir ? path.resolve(baseDir, d) : path.resolve(d))))];
 }
 
 function spawnCollect(cmd: string, args: string[], cwd: string, timeoutMs = 60000, stdinText?: string): Promise<{ code: number | null; stdout: string; stderr: string; error?: Error }> {
@@ -562,8 +562,10 @@ export async function compile(o: BuildOptions): Promise<BuildResult> {
   if (ok) {
     // 写入依赖与校验元数据
     try {
-      const depList = parseDepFile(depFile);
-      if (!depList.some(d => path.resolve(d).toLowerCase() === o.sourceFile.toLowerCase())) depList.unshift(o.sourceFile);
+      const depList = parseDepFile(depFile, path.dirname(o.sourceFile)).filter(d => !/\.gch$/i.test(d));
+      const samePath = (a: string, b: string) =>
+        process.platform === 'win32' ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+      if (!depList.some(d => samePath(d, o.sourceFile))) depList.unshift(o.sourceFile);
       const deps: { file: string; sha1: string }[] = [];
       for (const f of depList) {
         const h = fileSha1(f);

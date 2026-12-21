@@ -311,7 +311,7 @@ async function testRunAllDebugCaseAndFreopen() {
     'int main(){',
     '  int x;',
     '  if (scanf("%d", &x) != 1) return 1;',
-    '  if (x == -1) { for (;;) {} }',
+    '  if (x == -1) { volatile int stop = 0; while (!stop) {} }',
     '  if (x == -2) return 3;',
     '  printf("%d\\n", x * 2);',
     '  return 0;',
