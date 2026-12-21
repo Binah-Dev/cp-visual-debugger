@@ -1,0 +1,13 @@
+src/**
+test/**
+out/**
+out-test/**
+node_modules/**
+esbuild.js
+tsconfig.json
+PUBLISH.md
+**/*.map
+**/*.ts
+.gitignore
+dist/standalone.js
+.vscode/**

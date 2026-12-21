@@ -1,0 +1,431 @@
+{
+	"name": "cp-visual-debugger",
+	"displayName": "CP Visual Debugger：算法题一键调试与可视化",
+	"description": "为 C++ 算法竞赛设计的调试器：一键编译调试当前文件，大数组默认只取前 10 项不卡死，STL 容器画成数组格、堆树、键值表和图，执行轨迹时间线回看与条件定位，任意步确定性重放。基于 MinGW-w64 / GCC + GDB。",
+	"version": "0.1.5",
+	"publisher": "cpviz-dev",
+	"license": "MIT",
+	"icon": "resources/icon.png",
+	"engines": {
+		"vscode": "^1.85.0"
+	},
+	"categories": [
+		"Debuggers",
+		"Visualization",
+		"Programming Languages"
+	],
+	"keywords": [
+		"c++",
+		"cpp",
+		"competitive programming",
+		"算法竞赛",
+		"acm",
+		"oi",
+		"gdb",
+		"mingw",
+		"debug",
+		"visualization",
+		"stl"
+	],
+	"galleryBanner": {
+		"color": "#1F1F1F",
+		"theme": "dark"
+	},
+	"main": "./dist/extension.js",
+	"activationEvents": [
+		"onLanguage:cpp",
+		"onLanguage:c",
+		"onDebugResolve:cpviz",
+		"onDebugDynamicConfigurations:cpviz",
+		"onView:cpviz.panel"
+	],
+	"contributes": {
+		"commands": [
+			{
+				"command": "cpviz.debug",
+				"title": "编译并调试当前文件",
+				"category": "CP",
+				"icon": "$(debug-alt)"
+			},
+			{
+				"command": "cpviz.debugPickInput",
+				"title": "选择输入后编译并调试",
+				"category": "CP"
+			},
+			{
+				"command": "cpviz.record",
+				"title": "录制执行轨迹",
+				"category": "CP",
+				"icon": "$(record)"
+			},
+			{
+				"command": "cpviz.replayHere",
+				"title": "重放到时间线当前步",
+				"category": "CP"
+			},
+			{
+				"command": "cpviz.run",
+				"title": "编译并运行（自动比对 CPH / .out 答案）",
+				"category": "CP",
+				"icon": "$(play)"
+			},
+			{
+				"command": "cpviz.selectInput",
+				"title": "选择样例输入",
+				"category": "CP"
+			},
+			{
+				"command": "cpviz.query",
+				"title": "查询变量或轨迹",
+				"category": "CP"
+			},
+			{
+				"command": "cpviz.openPanel",
+				"title": "打开可视化面板",
+				"category": "CP"
+			},
+			{
+				"command": "cpviz.traceForward",
+				"title": "时间线下一步",
+				"category": "CP"
+			},
+			{
+				"command": "cpviz.traceBack",
+				"title": "时间线上一步",
+				"category": "CP"
+			},
+			{
+				"command": "cpviz.checkToolchain",
+				"title": "检查 g++ / GDB 工具链",
+				"category": "CP"
+			}
+		],
+		"keybindings": [
+			{
+				"key": "f5",
+				"command": "cpviz.debug",
+				"when": "editorLangId =~ /^(cpp|c)$/ && !inDebugMode && config.cpviz.f5Override"
+			},
+			{
+				"key": "f5",
+				"command": "cpviz.debug",
+				"when": "cpviz.inputEditor && config.cpviz.f5Override"
+			},
+			{
+				"key": "ctrl+f5",
+				"command": "cpviz.run",
+				"when": "(editorLangId =~ /^(cpp|c)$/ || cpviz.inputEditor) && !inDebugMode && config.cpviz.f5Override"
+			},
+			{
+				"key": "ctrl+alt+right",
+				"mac": "cmd+alt+right",
+				"command": "cpviz.traceForward",
+				"when": "cpviz.traceActive"
+			},
+			{
+				"key": "ctrl+alt+left",
+				"mac": "cmd+alt+left",
+				"command": "cpviz.traceBack",
+				"when": "cpviz.traceActive"
+			}
+		],
+		"menus": {
+			"editor/title/run": [
+				{
+					"command": "cpviz.debug",
+					"when": "resourceLangId =~ /^(cpp|c)$/",
+					"group": "navigation@0"
+				},
+				{
+					"command": "cpviz.record",
+					"when": "resourceLangId =~ /^(cpp|c)$/",
+					"group": "navigation@1"
+				},
+				{
+					"command": "cpviz.run",
+					"when": "resourceLangId =~ /^(cpp|c)$/",
+					"group": "navigation@2"
+				}
+			],
+			"commandPalette": [
+				{
+					"command": "cpviz.traceForward",
+					"when": "cpviz.traceActive"
+				},
+				{
+					"command": "cpviz.traceBack",
+					"when": "cpviz.traceActive"
+				}
+			]
+		},
+		"viewsContainers": {
+			"activitybar": [
+				{
+					"id": "cpviz",
+					"title": "CP-VIZ",
+					"icon": "resources/panel.svg"
+				}
+			]
+		},
+		"views": {
+			"cpviz": [
+				{
+					"type": "webview",
+					"id": "cpviz.panel",
+					"name": "可视化"
+				}
+			]
+		},
+		"breakpoints": [
+			{
+				"language": "cpp"
+			},
+			{
+				"language": "c"
+			}
+		],
+		"debuggers": [
+			{
+				"type": "cpviz",
+				"label": "CP Visual Debugger (GDB)",
+				"languages": [
+					"cpp",
+					"c"
+				],
+				"configurationAttributes": {
+					"launch": {
+						"required": [
+							"sourceFile"
+						],
+						"properties": {
+							"sourceFile": {
+								"type": "string",
+								"description": "要调试的源文件",
+								"default": "${file}"
+							},
+							"stdinFile": {
+								"type": "string",
+								"description": "样例输入文件；不写时使用记住的选择，或优先查找 CPH 样例，再查找 .in 文件"
+							},
+							"args": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								},
+								"description": "程序的命令行参数"
+							},
+							"compilerFlags": {
+								"type": "array",
+								"items": {
+									"type": "string"
+								},
+								"description": "覆盖设置里的编译参数"
+							},
+							"stopAtEntry": {
+								"type": "boolean",
+								"description": "总是停在 main 第一行",
+								"default": false
+							},
+							"record": {
+								"type": "boolean",
+								"description": "启动后直接录制执行轨迹",
+								"default": false
+							},
+							"boundsCheck": {
+								"type": "boolean",
+								"description": "越界检查模式（-D_GLIBCXX_ASSERTIONS）",
+								"default": false
+							},
+							"maxSteps": {
+								"type": "number",
+								"description": "录制步数上限"
+							},
+							"maxSeconds": {
+								"type": "number",
+								"description": "录制时间上限（秒）"
+							}
+						}
+					}
+				},
+				"initialConfigurations": [
+					{
+						"type": "cpviz",
+						"request": "launch",
+						"name": "CP: 调试当前文件",
+						"sourceFile": "${file}"
+					}
+				],
+				"configurationSnippets": [
+					{
+						"label": "CP Visual Debugger: 调试当前文件",
+						"description": "编译当前 C++ 文件并用 GDB 调试",
+						"body": {
+							"type": "cpviz",
+							"request": "launch",
+							"name": "CP: 调试当前文件",
+							"sourceFile": "^\"\\${file}\""
+						}
+					},
+					{
+						"label": "CP Visual Debugger: 录制轨迹",
+						"description": "从头录制执行轨迹",
+						"body": {
+							"type": "cpviz",
+							"request": "launch",
+							"name": "CP: 录制轨迹",
+							"sourceFile": "^\"\\${file}\"",
+							"record": true
+						}
+					}
+				]
+			}
+		],
+		"colors": [
+			{
+				"id": "cpviz.traceLineBackground",
+				"description": "时间线当前步所在行的背景",
+				"defaults": {
+					"dark": "#3794ff33",
+					"light": "#3794ff26",
+					"highContrast": "#3794ff55"
+				}
+			},
+			{
+				"id": "cpviz.hitCountForeground",
+				"description": "行末执行次数的颜色",
+				"defaults": {
+					"dark": "#6A9955",
+					"light": "#3F7F3F",
+					"highContrast": "#7CC36E"
+				}
+			},
+			{
+				"id": "cpviz.inlineValueForeground",
+				"description": "时间线行内值的颜色",
+				"defaults": {
+					"dark": "#C5A35E",
+					"light": "#8A6A1F",
+					"highContrast": "#E2B85C"
+				}
+			}
+		],
+		"configuration": {
+			"title": "CP Visual Debugger",
+			"properties": {
+				"cpviz.compiler.path": {
+					"type": "string",
+					"default": "g++",
+					"description": "g++ 的路径。默认从 PATH 和常见的 MinGW / MSYS2 安装位置查找。"
+				},
+				"cpviz.compiler.flags": {
+					"type": "string",
+					"default": "-std=c++17 -g -O0 -Wall -Wextra",
+					"description": "调试时的编译参数（必须包含 -g，建议 -O0）。"
+				},
+				"cpviz.compiler.stackSizeMB": {
+					"type": "number",
+					"default": 256,
+					"description": "Windows 下的栈大小（MB）。Windows 默认只有 1 MB，深递归 DFS 会直接崩溃。设为 0 不修改。"
+				},
+				"cpviz.compiler.boundsCheck": {
+					"type": "boolean",
+					"default": false,
+					"description": "越界检查模式：追加 -D_GLIBCXX_ASSERTIONS，vector 下标越界时立刻停在出错行。"
+				},
+				"cpviz.gdb.path": {
+					"type": "string",
+					"default": "",
+					"description": "GDB 的路径。留空时先找 g++ 同目录的 gdb，再找 PATH。需要带 Python 支持（MSYS2 的 GDB 自带）。"
+				},
+				"cpviz.build.dir": {
+					"type": "string",
+					"default": "",
+					"description": "存放可执行文件、输入输出副本和轨迹的目录。留空使用系统临时目录（Windows 上路径含中文时自动改用 C:\\cpviz-tmp）。"
+				},
+				"cpviz.view.defaultCount": {
+					"type": "number",
+					"default": 10,
+					"minimum": 1,
+					"maximum": 200,
+					"description": "数组和容器默认展开的项数（变量面板和 CP-VIZ 面板都生效）。"
+				},
+				"cpviz.view.sentinels": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [
+						"LLONG_MAX",
+						"INT_MAX",
+						"0x3f3f3f3f",
+						"0x3f3f3f3f3f3f3f3f"
+					],
+					"description": "显示为 ∞ 的“无穷大”哨兵值，可以写数字或 LLONG_MAX / INT_MAX。负值自动显示为 -∞。"
+				},
+				"cpviz.trace.maxSteps": {
+					"type": "number",
+					"default": 50000,
+					"description": "执行轨迹最多录制多少步。"
+				},
+				"cpviz.trace.maxSeconds": {
+					"type": "number",
+					"default": 10,
+					"description": "执行轨迹最多录制多少秒。"
+				},
+				"cpviz.trace.showHitCounts": {
+					"type": "boolean",
+					"default": true,
+					"description": "回看轨迹时在每行末尾显示执行次数。"
+				},
+				"cpviz.io.unbufferedStdout": {
+					"type": "boolean",
+					"default": true,
+					"description": "调试时关闭 stdout 缓冲，每次停下都能看到已经输出的内容。输出量很大时可以关掉。"
+				},
+				"cpviz.io.externalConsole": {
+					"type": "boolean",
+					"default": false,
+					"description": "（Windows）在单独的控制台窗口运行程序。"
+				},
+				"cpviz.run.timeoutSeconds": {
+					"type": "number",
+					"default": 5,
+					"description": "“编译并运行”的超时时间（秒）。"
+				},
+				"cpviz.debug.stopAtEntry": {
+					"type": "boolean",
+					"default": false,
+					"description": "总是停在 main 第一行。默认只有没设断点时才停在 main。"
+				},
+				"cpviz.debug.logMI": {
+					"type": "boolean",
+					"default": false,
+					"description": "在调试控制台打印与 GDB 的 MI 通信（排查问题用）。"
+				},
+				"cpviz.f5Override": {
+					"type": "boolean",
+					"default": true,
+					"description": "在 C/C++ 文件里，F5 直接编译并调试当前文件，Ctrl+F5 编译并运行。"
+				}
+			}
+		}
+	},
+	"scripts": {
+		"vscode:prepublish": "node esbuild.js --minify",
+		"build": "node esbuild.js",
+		"typecheck": "tsc --noEmit -p .",
+		"test": "npm run build && node test/core-regression.js && node test/core-boundary-regression.js && node test/trace-regression.js && node test/controller-regression.js && node test/controller-edge-regression.js && node test/run-regression.js && node test/cph-regression.js",
+		"test:panel": "node test/panel-regression.cjs",
+		"test:native": "node test/run-native.cjs",
+		"package": "vsce package --no-dependencies"
+	},
+	"devDependencies": {
+		"@types/node": "^20.19.43",
+		"@types/vscode": "1.85.0",
+		"@vscode/vsce": "^4.0.0",
+		"esbuild": "^0.28.2",
+		"typescript": "^5.9.3",
+		"@vscode/debugadapter": "^1.68.0",
+		"@vscode/debugprotocol": "^1.68.0"
+	}
+}

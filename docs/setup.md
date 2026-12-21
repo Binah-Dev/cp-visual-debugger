@@ -1,0 +1,57 @@
+# 安装 g++ 和 GDB（Windows）
+
+CP Visual Debugger 需要 g++ 和**带 Python 支持的 GDB**。下面是在 Windows 上最省事的做法：MSYS2 的 UCRT64 工具链，它的 GDB 自带 Python，也带了 libstdc++ 的打印器。
+
+## 1. 安装 MSYS2
+
+到 https://www.msys2.org 下载安装包，按默认路径装到 `C:\msys64`。
+
+## 2. 安装编译器和调试器
+
+从开始菜单打开 **MSYS2 UCRT64**（注意不是 MSYS2 MSYS），运行：
+
+```
+pacman -Syu
+pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb
+```
+
+第一条命令可能要求关闭窗口后重新打开再运行一次，照做即可。
+
+## 3. 加入 PATH
+
+把 `C:\msys64\ucrt64\bin` 加到系统环境变量 PATH 里（设置 → 系统 → 关于 → 高级系统设置 → 环境变量）。然后**完全关闭并重新打开 VS Code**。
+
+在新开的终端里检查：
+
+```
+g++ --version
+gdb --version
+```
+
+## 4. 在 VS Code 里确认
+
+命令面板（Ctrl+Shift+P）运行「CP: 检查 g++ / GDB 工具链」。确认 g++、GDB 的路径正确，并且 GDB 显示“Python 可用”。如果提示缺少工具，按提示设置 `cpviz.compiler.path` 或 `cpviz.gdb.path`，再重新检查。首次使用时，编译运行一个小样例，确认能够正常输出。
+
+## 常见问题
+
+**提示“这个 GDB 没有编译 Python 支持”。** 你的 PATH 里排在前面的是别的 MinGW（常见于 Dev-C++、CodeBlocks、老版本 TDM-GCC 自带的）。把 `C:\msys64\ucrt64\bin` 移到 PATH 最前面，或者在设置 `cpviz.gdb.path` 里直接填 `C:\msys64\ucrt64\bin\gdb.exe`。
+
+**源码放在中文或带空格的目录里。** 可以。插件会把可执行文件、输入输出副本放在只含英文的临时目录（默认在系统临时目录下的 `cpviz` 文件夹；如果临时目录本身含中文，就用 `C:\cpviz-tmp`）。也可以在设置 `cpviz.build.dir` 里指定。
+
+**程序里写了 `freopen("in.txt", "r", stdin)`。** 插件已把所选的 CPH 样例、文件或剪贴板内容接到标准输入；再次调用 `freopen` 会覆盖这个输入。相对路径会从临时构建目录查找。可以注释或删除原来的 `freopen`；如果还要保留直接运行程序时的文件输入，在 `main` 中读取数据前写：
+
+```cpp
+if (!std::getenv("CPVIZ_STDIN")) {
+    std::freopen("in.txt", "r", stdin);
+}
+```
+
+`std::getenv` 需要包含 `<cstdlib>`，`std::freopen` 需要包含 `<cstdio>`。插件运行程序时会设置 `CPVIZ_STDIN`，因此会保留面板选择的输入。插件也是本地编译，常见的 `#ifndef ONLINE_JUDGE` 无法区分这两种启动方式。
+
+**录制很慢或者录不完。** 录制是在 GDB 里逐行执行，适合样例规模的数据。可以把输入改小，或者在设置里调大 `cpviz.trace.maxSteps` / `cpviz.trace.maxSeconds`。
+
+**按暂停没有反应。** 少数 Windows 版 GDB 不支持异步模式，插件会改用 Windows 的 DebugBreakProcess 让程序停下，需要一两秒。
+
+## Linux / macOS
+
+Linux 上安装发行版的 `g++` 和 `gdb` 即可（Ubuntu：`sudo apt install g++ gdb`）。macOS 上 Apple 的 clang 不带 GDB，需要用 Homebrew 安装 `gcc` 和 `gdb`，并按 Homebrew 的说明给 gdb 签名；推荐在 Windows 或 Linux 上使用。
