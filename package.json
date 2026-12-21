@@ -4,6 +4,16 @@
 	"description": "为 C++ 算法竞赛设计的调试器：一键编译调试当前文件，大数组默认只取前 10 项不卡死，STL 容器画成数组格、堆树、键值表和图，执行轨迹时间线回看与条件定位，任意步确定性重放。基于 MinGW-w64 / GCC + GDB。",
 	"version": "0.2.0",
 	"publisher": "cpviz-dev",
+	"author": {
+		"name": "Binah",
+		"url": "https://github.com/Binah-Dev"
+	},
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/Binah-Dev/cp-visual-debugger.git"
+	},
+	"homepage": "https://github.com/Binah-Dev/cp-visual-debugger#readme",
+	"bugs": "https://github.com/Binah-Dev/cp-visual-debugger/issues",
 	"license": "MIT",
 	"icon": "resources/icon.png",
 	"engines": {

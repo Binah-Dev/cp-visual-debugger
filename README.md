@@ -1,5 +1,9 @@
 # CP Visual Debugger：算法题一键调试与可视化
 
+[![Release](https://img.shields.io/github/v/release/Binah-Dev/cp-visual-debugger)](https://github.com/Binah-Dev/cp-visual-debugger/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![VS Code](https://img.shields.io/badge/VS%20Code-%3E%3D1.85.0-007ACC.svg)](https://code.visualstudio.com/)
+
 为写 C++ 算法题的人设计的 VS Code 调试器。打开 `.cpp` 按 F5 就能调试当前文件，样例输入自动接到标准输入；20 万项的全局数组展开也不会卡；STL 容器画成你脑子里的样子；还能把整个执行过程录下来，拖着时间线回看逻辑是在哪一步走偏的。
 
 底层是 MinGW-w64 / GCC + GDB。插件自带调试适配器和一个在 GDB 里运行的 Python 扩展，不依赖微软的 C/C++ 扩展。
@@ -40,6 +44,17 @@
 
 **其他细节。** Windows 下自动把栈开到 256 MB，深递归不会在本地莫名崩溃。段错误、除零、`abort` 停下时给出中文的常见原因。死循环时按暂停能看到卡在哪一行。可选的越界检查模式（`-D_GLIBCXX_ASSERTIONS`）让 `vector` 越界立刻停在出错行。
 
+## 安装方法
+
+前往 [GitHub Releases](https://github.com/Binah-Dev/cp-visual-debugger/releases) 下载最新版本的 `cp-visual-debugger-0.2.0.vsix`，使用以下任一方式安装：
+
+- **VS Code 界面安装**：打开扩展侧栏（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd>）→ 右上角 `···` → **从 VSIX 安装…** → 选择下载的 `.vsix` 文件。
+- **命令行安装**：
+
+```bash
+code --install-extension cp-visual-debugger-0.2.0.vsix
+```
+
 ## 环境要求
 
 需要 g++ 和**带 Python 支持的 GDB**。Windows 上推荐 MSYS2 的 UCRT64 工具链：装好 MSYS2 后在 UCRT64 终端运行 `pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-gdb`，再把 `C:\msys64\ucrt64\bin` 加入 PATH。完整步骤在命令面板运行「CP: 检查 g++ / GDB 工具链」后点「查看安装说明」。
@@ -76,6 +91,26 @@
 ## 已知限制
 
 只支持单线程程序（算法题基本都是）。必须用 `-O0` 调试，开优化后变量会被优化掉。轨迹录制在 GDB 里逐行进行，速度大约每秒几千步，适合样例规模的数据；大数据请缩小输入，或在设置里调高上限。Windows 版 GDB 对含中文的路径支持不好，所以插件把可执行文件和输入输出副本放在只含英文的临时目录里，你的源码可以放在任何地方。
+
+## 从源码构建
+
+需要 Node.js 20+、`g++` 以及带 Python 支持的 `gdb`：
+
+```bash
+git clone https://github.com/Binah-Dev/cp-visual-debugger.git
+cd cp-visual-debugger
+npm install
+npm run typecheck
+npm run vscode:prepublish
+npm run package        # 生成 cp-visual-debugger-*.vsix
+```
+
+运行测试：
+
+```bash
+npm test               # DAP / GDB / 轨迹 / 控制器 / CPH 回归测试
+npm run test:panel     # 面板 Webview 渲染与 CSP 回归测试（需 Edge 或 Chrome）
+```
 
 ## 许可
 

@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test-linux:
+    name: Build & Test (Ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install GCC and GDB
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ gdb
+          g++ --version
+          gdb --version
+          gdb -batch -ex "python import sys; print(sys.version)"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build production bundle
+        run: npm run vscode:prepublish
+
+      - name: Run test suites
+        run: npm test
+
+      - name: Run panel regression tests
+        run: npm run test:panel
+
+      - name: Verify VSIX packaging
+        run: npm run package
+
+  verify-windows:
+    name: Build & Panel Tests (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build production bundle
+        run: npm run vscode:prepublish
+
+      - name: Run panel regression tests
+        run: npm run test:panel
+
+      - name: Verify VSIX packaging
+        run: npm run package

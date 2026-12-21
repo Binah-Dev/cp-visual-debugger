@@ -11,3 +11,5 @@ PUBLISH.md
 .gitignore
 dist/standalone.js
 .vscode/**
+.github/**
+*.vsix

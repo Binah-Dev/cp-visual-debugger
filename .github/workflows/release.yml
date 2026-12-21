@@ -1,0 +1,72 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.2.0; defaults to v<package.json version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Package & Publish Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build production bundle
+        run: npm run vscode:prepublish
+
+      - name: Package VSIX
+        run: npm run package
+
+      - name: Extract release notes from CHANGELOG.md
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          node -e '
+          const fs = require("fs");
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          let tag = (process.env.INPUT_TAG || "").trim();
+          if (!tag) tag = process.env.REF_TYPE === "tag" ? process.env.REF_NAME : ("v" + pkg.version);
+          const version = tag.replace(/^v/i, "");
+          const changelog = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n");
+          const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const re = new RegExp(`^##\\s+v?${escaped}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|(?![\\s\\S]))`, "m");
+          const m = re.exec(changelog);
+          const notes = m ? m[1].trim() : `CP Visual Debugger ${tag}`;
+          fs.writeFileSync("RELEASE_NOTES.md", notes + "\n", "utf8");
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=${tag}\nversion=${version}\n`);
+          '
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: CP Visual Debugger ${{ steps.meta.outputs.tag }}
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: true
+          files: cp-visual-debugger-*.vsix

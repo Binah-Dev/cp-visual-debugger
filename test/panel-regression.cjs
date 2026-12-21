@@ -68,6 +68,7 @@ server.listen(port, '127.0.0.1', () => {
   }
   const child = spawn(browser, [
     '--headless=new',
+    ...(process.platform === 'linux' && process.env.CI ? ['--no-sandbox', '--disable-dev-shm-usage'] : []),
     '--disable-gpu',
     '--no-first-run',
     '--no-default-browser-check',
