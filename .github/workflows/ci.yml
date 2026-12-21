@@ -37,8 +37,29 @@ jobs:
       - name: Build production bundle
         run: npm run vscode:prepublish
 
+      - name: Build test bundles
+        run: npm run build
+
       - name: Run test suites
-        run: npm test
+        run: |
+          for t in \
+            test/core-regression.js \
+            test/core-boundary-regression.js \
+            test/trace-regression.js \
+            test/controller-regression.js \
+            test/controller-edge-regression.js \
+            test/run-regression.js \
+            test/cph-regression.js \
+            test/host-v020-regression.js; do
+            echo "=== Running $t ==="
+            if ! out=$(node "$t" 2>&1); then
+              echo "$out"
+              summary=$(echo "$out" | tail -n 20 | tr '\r\n' ' ' | sed 's/  */ /g')
+              echo "::error title=Failed $t::$summary"
+              exit 1
+            fi
+            echo "$out"
+          done
 
       - name: Run panel regression tests
         run: npm run test:panel
