@@ -12,4 +12,5 @@ PUBLISH.md
 dist/standalone.js
 .vscode/**
 .github/**
+examples/**
 *.vsix

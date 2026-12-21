@@ -1,20 +1,40 @@
-# 更新记录
+# 更新记录 / Changelog
 
 ## 0.2.0
+
+### English Highlights
+
+- **Faster Compilation & Safe Incremental Cache**:
+  - Added `-MMD` header dependency tracking + SHA-1 content cache (`0ms` rebuild when source and local headers are unchanged; immediate invalidation on any header edit).
+  - Automatic `<bits/stdc++.h>.gch` precompiled header (`cpviz.build.usePch`, 2–3× faster cold builds) and linked `cpviz_io.o` (keeps user translation units clean).
+  - LRU build directory eviction and precompiled Windows `cpviz_break.exe` interrupt helper.
+- **One-Key CPH Batch Judge & OJ-Accurate Execution**:
+  - Added **Compile & Run All CPH Cases** (`cpviz.runAll`, <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F5</kbd>): compiles once with `-O2` (`cpviz.run.flags`), runs all CPH / `.in` cases concurrently, displays per-case `AC / WA / TLE / RE` verdicts + diff previews in the panel, and lets you jump straight into debugging any failing case in 1 click.
+  - Supports `token` / `exact` / `float` (`cpviz.run.diffMode`, `cpviz.run.floatEps`) output comparison, source-directory `cwd` for OI `freopen`, and Windows NTSTATUS crash decoding (`SIGSEGV`, Stack Overflow, Div/0, `abort`).
+- **Debugger, GDB Python & Trace Engine Upgrades**:
+  - Side-effect-free STL/PBDS expression evaluation (never mutates `std::map` / `unordered_map`), `NaN` / `±Inf` / `@@` JSON framing safety, single-line loop & single-line function tracing, and native GDB `ignore_count` fast-forward replay with divergence warnings.
+  - Added `__gnu_pbds::tree`, `gp_hash_table`, `cc_hash_table`, `__int128`, `std::span`, `string_view`, `optional`, `variant`, `valarray`, expandable struct pointers (`Node*`), `namespace` globals, and printer-less direct container decoders.
+  - Hardened GDB/MI timeouts, exact token matching, coalesced live panel refreshes (`stopSeq`), single-card view-shape switching, zero-sleep CPH reads, and C++14 digit separator (`1'000`) parsing.
+- **Richer Visualizations & Wide Popout Tab**:
+  - **Graph v2**: Circular / BFS-tree layout toggle, curved bidirectional & self-loop edges, pan/zoom, active `u → v` highlight, and live **Node Overlay** (`dist` / `vis` binding).
+  - **2D DP Grid v2**: Sticky headers, `(i, j)` crosshair, percentile heatmap, Transpose (`T`), and scalar `0b` binary + popcount toggle.
+  - **1D / Tree / Heap / String / Bitset**: 1-indexed binary/segment tree (`树(1-idx)`), `priority_queue` `大根堆`/`小根堆` heap trees, KMP character grid (`字符格`), compact `bitset` strip, **Timeline v2** zoom/play/watch jumps, and synced **Editor Tab Popout** (`cpviz.openPanelTab`).
+
+### 简体中文更新
 
 - **编译提速与增量缓存**：
   - 引入基于 `-MMD` 头文件依赖与内容 SHA-1 的安全增量编译缓存，源码与本地头文件均未变动时毫秒级跳过重编，头文件修改立即失效重编。
   - 自动检测 `#include <bits/stdc++.h>` 并构建预编译头（`.gch`，可通过 `cpviz.build.usePch` 控制），冷编提速约 2–3 倍；调试 I/O 改为链接式 `cpviz_io.o`，不再污染用户源码编译单元。
   - 自动按 LRU 清理过期构建目录，Windows 暂停改为预编译轻量 `cpviz_break.exe`。
 - **一键批量评测与真实 OJ 体验**：
-  - 新增 `CP: 编译并运行全部 CPH 样例`（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F5</kbd>），一次 `-O2` 编译并并发执行全部 CPH / `.in` 样例，在面板展示每组样例 AC / WA / TLE / RE 判定、耗时、首处差异，并支持一键切换到任意 WA/RE 样例直接调试。
+  - 新增 `CP: 编译并运行全部 CPH 样例`（<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F5</kbd>），一次 `-O2` 编译并并发执行全部 CPH / `.in` 样例，在面板展示每组样例 `AC / WA / TLE / RE` 判定、耗时、首处差异，并支持一键切换到任意 WA/RE 样例直接调试。
   - `Ctrl+F5` 与批量评测默认使用独立的 `cpviz.run.flags`（`-O2`）、以源文件所在目录为工作目录（兼容 OI `freopen`），支持 `token` / `exact` / `float` 比对模式与 Windows NTSTATUS 崩溃原因解码（SIGSEGV / 栈溢出 / 除零 / abort）。
-- **调试器与轨迹引擎提速与稳健性**：
-  - 修复 GDB/MI 请求超时、精确 token 匹配、`stdin` 断管防护与 Windows 进程树快速清理；合并停下后的重复面板刷新；切换数组/网格/图视图改为单卡片增量拉取。
-  - 加速轨迹重放（目标行命中次数加速 + 偏差告警）、去除 CPH 启动 650ms 固定等待、消除轨迹存储 `JSON.parse` 抖动，支持 C++14 数字分隔符（`1'000`）并过滤数组声明误判。
-- **可视化面板与图/树增强**：
-  - 支持 `CP: 在编辑器标签页打开可视化面板` 独立宽屏标签页同步视图。
-  - 修复并强化 `std::priority_queue` 堆树、邻接表图画布（含距离/状态数组叠加层、有向/无向切换、力导向布局）以及 C++11/14/17/20 STL 容器适配。
+- **调试器、GDB Python 与轨迹引擎升级**：
+  - 修复 GDB/MI 请求超时、精确 token 匹配、`stdin` 断管防护与 Windows 进程树快速清理；合并停下后的重复面板刷新（`stopSeq`）；切换数组/网格/图视图改为单卡片增量拉取。
+  - 无副作用 STL/PBDS 查询（绝不因 `mp[k]` 意外插键），支持 `__gnu_pbds` 平衡树与哈希表、`__int128`、`std::span` / `string_view` / `optional` / `variant` / `valarray` 与结构体指针展开；支持单行循环/递归录制与基于 `ignore_count` 的高速确定性重放（含偏差告警）；去除 CPH 650ms 固定等待，支持 C++14 数字分隔符（`1'000`）。
+- **可视化画布与宽屏弹出标签页**：
+  - 支持 `CP: 在编辑器标签页打开可视化面板` 独立宽屏同步视图。
+  - 强化邻接表图画布（环形/分层树布局、双向弯边/自环、节点数组叠加层、缩放平移）、二维 DP 热力图（冻结表头、`(i, j)` 十字准星、转置）、一维线段树（`树(1-idx)`）、大小根堆树、KMP 字符格、紧凑 `bitset`、`0b` 状压二进制与时间线 v2。
 
 ## 0.1.5
 

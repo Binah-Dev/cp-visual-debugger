@@ -40,7 +40,7 @@ jobs:
       - name: Package VSIX
         run: npm run package
 
-      - name: Extract release notes from CHANGELOG.md
+      - name: Build bilingual release notes from CHANGELOG.md
         id: meta
         env:
           INPUT_TAG: ${{ inputs.tag }}
@@ -53,12 +53,27 @@ jobs:
           let tag = (process.env.INPUT_TAG || "").trim();
           if (!tag) tag = process.env.REF_TYPE === "tag" ? process.env.REF_NAME : ("v" + pkg.version);
           const version = tag.replace(/^v/i, "");
+          const vsix = `cp-visual-debugger-${version}.vsix`;
           const changelog = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n");
           const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           const re = new RegExp(`^##\\s+v?${escaped}\\b[^\\n]*\\n([\\s\\S]*?)(?=^##\\s+|(?![\\s\\S]))`, "m");
           const m = re.exec(changelog);
-          const notes = m ? m[1].trim() : `CP Visual Debugger ${tag}`;
-          fs.writeFileSync("RELEASE_NOTES.md", notes + "\n", "utf8");
+          const extracted = m ? m[1].trim() : `CP Visual Debugger ${tag}`;
+          const install = [
+            "---",
+            "",
+            "### Quick Install / 快速安装",
+            "",
+            `Download **\`${vsix}\`** below, then install in VS Code (**Extensions → \`···\` → Install from VSIX…**) or via CLI:`,
+            "",
+            "```bash",
+            `code --install-extension ${vsix}`,
+            "```",
+            "",
+            "- Toolchain Setup: [English](https://github.com/Binah-Dev/cp-visual-debugger/blob/main/docs/setup.en.md) | [简体中文](https://github.com/Binah-Dev/cp-visual-debugger/blob/main/docs/setup.md)",
+            "- Runnable C++17 Demos: [`examples/`](https://github.com/Binah-Dev/cp-visual-debugger/tree/main/examples)",
+          ].join("\n");
+          fs.writeFileSync("RELEASE_NOTES.md", extracted + "\n\n" + install + "\n", "utf8");
           fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=${tag}\nversion=${version}\n`);
           '
 

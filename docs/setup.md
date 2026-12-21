@@ -1,6 +1,8 @@
-# 安装 g++ 和 GDB（Windows）
+# 安装 g++ 和 GDB（Windows / Linux / macOS）
 
-CP Visual Debugger 需要 g++ 和**带 Python 支持的 GDB**。下面是在 Windows 上最省事的做法：MSYS2 的 UCRT64 工具链，它的 GDB 自带 Python，也带了 libstdc++ 的打印器。
+[English](setup.en.md) | [简体中文](setup.md)
+
+CP Visual Debugger 需要 g++ 和**带 Python 支持的 GDB**。Windows 上推荐 **MSYS2 UCRT64**（或免安装的 **WinLibs MinGW-w64** 压缩包，https://winlibs.com ），两者都自带支持 Python 的 GDB 和 libstdc++ 打印器。
 
 ## 1. 安装 MSYS2
 
