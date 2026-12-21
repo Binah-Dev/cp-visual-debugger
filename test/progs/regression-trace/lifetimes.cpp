@@ -28,17 +28,19 @@ int main() {
     char character = text[1];
     text.clear();
     total += 1; // CHECK string-clear
-    long long big = 9007199254740993LL;
-    long long smaller = 9007199254740992LL;
-    long long negative = -9007199254740993LL;
-    long long maximum = LLONG_MAX;
-    long long minimum = LLONG_MIN;
-    long long limits[2] = {LLONG_MIN, LLONG_MAX};
-    long long sampled_limit = limits[0];
-    sampled_limit = limits[1];
-    int positive = 5;
-    int small_negative = -7;
-    total += 1; // CHECK wide-comparison
-    std::printf("RESULT total=%d big=%lld smaller=%lld\n", total, big, smaller);
+    {
+        long long big = 9007199254740993LL;
+        long long smaller = 9007199254740992LL;
+        long long negative = -9007199254740993LL;
+        long long maximum = LLONG_MAX;
+        long long minimum = LLONG_MIN;
+        long long limits[2] = {LLONG_MIN, LLONG_MAX};
+        long long sampled_limit = limits[0];
+        sampled_limit = limits[1];
+        int positive = 5;
+        int small_negative = -7;
+        total += 1; // CHECK wide-comparison
+        std::printf("RESULT total=%d big=%lld smaller=%lld\n", total, big, smaller);
+    }
     return setup;
 }
